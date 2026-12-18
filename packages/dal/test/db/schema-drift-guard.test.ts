@@ -36,7 +36,6 @@ const LEGACY_MONGO_ONLY_REPOS = new Set(['datasetCollectionTag']);
  */
 const PENDING_OCEANBASE_REPOS = new Set([
   'accountCancellation',
-  'adminTeamSelector',
   'agentSkill',
   'agentSkillsVersion',
   'aiModel',
@@ -96,11 +95,9 @@ const PENDING_OCEANBASE_REPOS = new Set([
   'systemModerationPlugin',
   'systemPluginTool',
   'systemPluginToolTag',
-  'team',
   'teamAudit',
   'teamDiscountCoupon',
   'teamInstalledPlugin',
-  'teamMember',
   'teamSubCoupon',
   'teamSubscription',
   'timerLock',
@@ -110,8 +107,6 @@ const PENDING_OCEANBASE_REPOS = new Set([
   'usage',
   'usageItem',
   'usageTask',
-  'user',
-  'userAccount',
   'vectorTask'
 ]);
 
