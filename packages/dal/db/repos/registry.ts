@@ -51,7 +51,6 @@ import { outLinkMongoCollection } from './outLink/mongo/schema';
 import { pluginToolSecretMongoCollection } from './pluginToolSecret/mongo/schema';
 import { resourcePermissionMongoCollection } from './resourcePermission/mongo/schema';
 import { s3DownloadAliasMongoCollection } from './s3DownloadAlias/mongo/schema';
-import { usageTaskMongoCollection } from './usageTask/mongo/schema';
 import { vectorTaskMongoCollection } from './vectorTask/mongo/schema';
 import { s3TtlMongoCollection } from './s3Ttl/mongo/schema';
 import { s3UploadSessionMongoCollection } from './s3UploadSession/mongo/schema';
@@ -64,17 +63,24 @@ import { systemPluginToolMongoCollection } from './systemPluginTool/mongo/schema
 import { systemPluginToolTagMongoCollection } from './systemPluginToolTag/mongo/schema';
 import { teamAuditMongoCollection } from './teamAudit/mongo/schema';
 import { teamDiscountCouponMongoCollection } from './teamDiscountCoupon/mongo/schema';
+import { TEAM_DISCOUNT_COUPON_OCEANBASE_DDL } from './teamDiscountCoupon/oceanbase/table';
 import { teamInstalledPluginMongoCollection } from './teamInstalledPlugin/mongo/schema';
 import { teamMongoCollection } from './team/mongo/schema';
 import { teamMemberMongoCollection } from './teamMember/mongo/schema';
 import { teamSubCouponMongoCollection } from './teamSubCoupon/mongo/schema';
+import { TEAM_SUB_COUPON_OCEANBASE_DDL } from './teamSubCoupon/oceanbase/table';
 import { teamSubscriptionMongoCollection } from './teamSubscription/mongo/schema';
+import { TEAM_SUBSCRIPTION_OCEANBASE_DDL } from './teamSubscription/oceanbase/table';
 import { timerLockMongoCollection } from './timerLock/mongo/schema';
 import { tmpDataMongoCollection } from './tmpData/mongo/schema';
 import { trackMongoCollection } from './track/mongo/schema';
 import { ttsBufferMongoCollection } from './ttsBuffer/mongo/schema';
 import { usageMongoCollection } from './usage/mongo/schema';
+import { USAGE_OCEANBASE_DDL } from './usage/oceanbase/table';
 import { usageItemMongoCollection } from './usageItem/mongo/schema';
+import { USAGE_ITEM_OCEANBASE_DDL } from './usageItem/oceanbase/table';
+import { usageTaskMongoCollection } from './usageTask/mongo/schema';
+import { USAGE_TASK_OCEANBASE_DDL } from './usageTask/oceanbase/table';
 import { userMongoCollection } from './user/mongo/schema';
 import { userAccountMongoCollection } from './userAccount/mongo/schema';
 
@@ -160,4 +166,12 @@ export const coreMongoCollections: readonly MongoCollectionDefinition<unknown>[]
 ];
 
 /** 开源主仓已迁入 `@fastgpt/dal` 的 OceanBase 原生建表 DDL 列表（供测试环境初始化使用）。 */
-export const coreOceanBaseDdls: readonly string[] = [APP_REGISTRATION_OCEANBASE_DDL];
+export const coreOceanBaseDdls: readonly string[] = [
+  APP_REGISTRATION_OCEANBASE_DDL,
+  TEAM_DISCOUNT_COUPON_OCEANBASE_DDL,
+  TEAM_SUB_COUPON_OCEANBASE_DDL,
+  TEAM_SUBSCRIPTION_OCEANBASE_DDL,
+  USAGE_OCEANBASE_DDL,
+  USAGE_ITEM_OCEANBASE_DDL,
+  USAGE_TASK_OCEANBASE_DDL
+];
