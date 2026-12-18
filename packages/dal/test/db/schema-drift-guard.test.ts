@@ -85,7 +85,6 @@ const PENDING_OCEANBASE_REPOS = new Set([
   'orgMember',
   'outLink',
   'pluginToolSecret',
-  'resourcePermission',
   's3DownloadAlias',
   's3Ttl',
   's3UploadSession',

@@ -50,6 +50,7 @@ import { orgMemberMongoCollection } from './orgMember/mongo/schema';
 import { outLinkMongoCollection } from './outLink/mongo/schema';
 import { pluginToolSecretMongoCollection } from './pluginToolSecret/mongo/schema';
 import { resourcePermissionMongoCollection } from './resourcePermission/mongo/schema';
+import { RESOURCE_PERMISSION_OCEANBASE_DDL } from './resourcePermission/oceanbase/table';
 import { s3DownloadAliasMongoCollection } from './s3DownloadAlias/mongo/schema';
 import { usageTaskMongoCollection } from './usageTask/mongo/schema';
 import { vectorTaskMongoCollection } from './vectorTask/mongo/schema';
@@ -160,4 +161,7 @@ export const coreMongoCollections: readonly MongoCollectionDefinition<unknown>[]
 ];
 
 /** 开源主仓已迁入 `@fastgpt/dal` 的 OceanBase 原生建表 DDL 列表（供测试环境初始化使用）。 */
-export const coreOceanBaseDdls: readonly string[] = [APP_REGISTRATION_OCEANBASE_DDL];
+export const coreOceanBaseDdls: readonly string[] = [
+  APP_REGISTRATION_OCEANBASE_DDL,
+  RESOURCE_PERMISSION_OCEANBASE_DDL
+];
