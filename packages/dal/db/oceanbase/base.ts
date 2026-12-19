@@ -326,13 +326,21 @@ export const parseOceanBaseJsonColumn = (raw: unknown): unknown => {
   return raw;
 };
 
-/** 将 OceanBase `TINYINT(1)` 列值映射为布尔值（保留 `null`、`undefined` 与非 `0`/`1` 脏值交由出口 Zod 校验拦截）。 */
-export const parseOceanBaseTinyIntBoolean = (
-  value: number | boolean | null | undefined
-): boolean | number | null | undefined => {
-  if (value === 0) return false;
-  if (value === 1) return true;
-  return value;
+/**
+ * 将 OceanBase `TINYINT(1)` 列值映射为布尔值：
+ * 透传 `null`、`undefined` 与非 `0`/`1` 脏值，交由出口 Zod 校验拦截（与 `parseOceanBaseJsonColumn` 边界语义一致）。
+ */
+export const parseOceanBaseTinyIntBoolean = (raw: unknown): unknown => {
+  if (raw === null || raw === undefined) {
+    return raw;
+  }
+  if (raw === 0) {
+    return false;
+  }
+  if (raw === 1) {
+    return true;
+  }
+  return raw;
 };
 
 /** 解析当前上下文对应的 OceanBase Kysely 执行器（携带 `tx` 时优先走事务连接并忽略只读副本）。 */
@@ -499,17 +507,11 @@ export abstract class OceanBaseRepositoryBase<
 
   /**
    * 捕获 OceanBase `1062` / `ER_DUP_ENTRY` 并复用共享 `withUniqueConflict` 映射为 `DbUniqueConflictError`：
-   * - 传入 `resolveConstraint` 时以其返回值（含显式 `undefined`）覆盖逻辑 `constraint`，同时保留原始 `cause` 供底层物理键诊断；
-   * - 未传入时，实际表与约束名优先取服务端驱动证据（`driverTarget`），仅驱动未提供时才回退调用方写入目标表与逻辑提示，避免覆盖服务端证据。
+   * 实际表与约束名优先取服务端驱动证据（`driverTarget`），仅驱动未提供时才回退调用方写入目标表与逻辑提示，避免覆盖服务端证据。
    */
   protected override async withUniqueConflict<T>(
     run: () => Promise<T>,
-    options?: {
-      table?: string;
-      constraint?: string;
-      message?: string;
-      resolveConstraint?: (target: { table?: string; keyName?: string }) => string | undefined;
-    }
+    options?: { table?: string; constraint?: string; message?: string }
   ): Promise<T> {
     try {
       return await run();
@@ -520,32 +522,6 @@ export abstract class OceanBaseRepositoryBase<
       const driverTarget = extractOceanBaseDuplicateKeyTarget(error);
       const existingTable = error instanceof DbUniqueConflictError ? error.table : undefined;
       const table = driverTarget?.table ?? options?.table ?? existingTable ?? this.tableName;
-      if (options?.resolveConstraint !== undefined) {
-        const constraint = options.resolveConstraint({
-          table: driverTarget?.table,
-          keyName: driverTarget?.keyName
-        });
-        // 已是同表/同逻辑约束/同消息的 DbUniqueConflictError 时直接透传，避免重复嵌套包装。
-        if (
-          error instanceof DbUniqueConflictError &&
-          error.table === table &&
-          error.constraint === constraint &&
-          (options.message === undefined || error.message === options.message)
-        ) {
-          throw error;
-        }
-        // 不经共享 wrapUniqueConflict，避免其 `constraint ?? error.constraint` 在显式返回 undefined 时保留旧物理键名。
-        throw new DbUniqueConflictError({
-          ...(options.message !== undefined
-            ? { message: options.message }
-            : error instanceof DbUniqueConflictError
-              ? { message: error.message }
-              : {}),
-          table,
-          constraint,
-          cause: error
-        });
-      }
       const constraint = driverTarget?.keyName ?? options?.constraint;
       return wrapUniqueConflict({
         table,

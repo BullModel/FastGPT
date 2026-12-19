@@ -234,12 +234,7 @@ class TestHelperOceanBaseRepository extends OceanBaseRepositoryBase<
 
   runWithUniqueConflict<T>(
     fn: () => Promise<T>,
-    options?: {
-      table?: string;
-      constraint?: string;
-      message?: string;
-      resolveConstraint?: (target: { table?: string; keyName?: string }) => string | undefined;
-    }
+    options?: { table?: string; constraint?: string; message?: string }
   ): Promise<T> {
     return this.withUniqueConflict(fn, options);
   }
@@ -605,64 +600,6 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
     expect(repo.matchesUniqueKey(wrappedOuterErr, ['PRIMARY'], 'ob_helper_item_tags')).toBe(true);
     expect(repo.matchesUniqueKey(wrappedOuterErr, ['fg_items_tag'], 'ob_helper_items')).toBe(false);
 
-    // resolveConstraint 支持显式返回 undefined（含覆盖已包装 DbUniqueConflictError 的旧物理键名）或逻辑名，同时保留 table 与 cause 诊断
-    const rawPrimaryDup = Object.assign(
-      new Error("Duplicate entry 'id-1' for key 'ob_helper_items.PRIMARY'"),
-      { errno: 1062, code: 'ER_DUP_ENTRY' }
-    );
-    const defaultAttributed = await repo
-      .runWithUniqueConflict(() => Promise.reject(rawPrimaryDup))
-      .catch((err) => err);
-    expectUniqueConflict(defaultAttributed, {
-      table: 'ob_helper_items',
-      constraint: 'PRIMARY'
-    });
-
-    const clearedFromRaw = await repo
-      .runWithUniqueConflict(() => Promise.reject(rawPrimaryDup), {
-        resolveConstraint: () => undefined
-      })
-      .catch((err) => err);
-    const clearedFromRawConflict = expectUniqueConflict(clearedFromRaw, {
-      table: 'ob_helper_items'
-    });
-    expect(clearedFromRawConflict.constraint).toBeUndefined();
-    expect(clearedFromRawConflict.cause).toBe(rawPrimaryDup);
-    expect(extractOceanBaseDuplicateKeyName(clearedFromRawConflict)).toBe('PRIMARY');
-
-    const clearedFromWrapped = await repo
-      .runWithUniqueConflict(() => Promise.reject(defaultAttributed), {
-        resolveConstraint: () => undefined
-      })
-      .catch((err) => err);
-    const clearedFromWrappedConflict = expectUniqueConflict(clearedFromWrapped, {
-      table: 'ob_helper_items'
-    });
-    expect(clearedFromWrappedConflict.constraint).toBeUndefined();
-    expect(clearedFromWrappedConflict.cause).toBe(defaultAttributed);
-    expect(extractOceanBaseDuplicateKeyName(clearedFromWrappedConflict)).toBe('PRIMARY');
-
-    const mappedLogical = await repo
-      .runWithUniqueConflict(() => Promise.reject(dupErr), {
-        resolveConstraint: ({ keyName }) =>
-          keyName === 'fg_ob0_items_code' ? 'logicalCode' : undefined
-      })
-      .catch((err) => err);
-    const mappedLogicalConflict = expectUniqueConflict(mappedLogical, {
-      table: 'ob_helper_items',
-      constraint: 'logicalCode'
-    });
-    expect(mappedLogicalConflict.cause).toBe(dupErr);
-    expect(extractOceanBaseDuplicateKeyName(mappedLogicalConflict)).toBe('fg_ob0_items_code');
-
-    const mappedSameInstance = await repo
-      .runWithUniqueConflict(() => Promise.reject(mappedLogical), {
-        resolveConstraint: ({ keyName }) =>
-          keyName === 'fg_ob0_items_code' ? 'logicalCode' : undefined
-      })
-      .catch((err) => err);
-    expect(mappedSameInstance).toBe(mappedLogical);
-
     // 3. upsertRow 校验空载荷/全 undefined/禁止修改 _id、编译 ON DUPLICATE KEY UPDATE
     await expect(repo.upsertItem({ values: rows[0]!, update: {} })).rejects.toThrow(
       'upsertRow update payload must not be empty'
@@ -761,16 +698,16 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
     expect(parseOceanBaseJsonColumn('not-json')).toBe('not-json');
     expect(parseOceanBaseJsonColumn(null)).toBeNull();
 
+    expect(parseOceanBaseTinyIntBoolean(undefined)).toBeUndefined();
+    expect(parseOceanBaseTinyIntBoolean(null)).toBeNull();
     expect(parseOceanBaseTinyIntBoolean(0)).toBe(false);
     expect(parseOceanBaseTinyIntBoolean(1)).toBe(true);
     expect(parseOceanBaseTinyIntBoolean(false)).toBe(false);
     expect(parseOceanBaseTinyIntBoolean(true)).toBe(true);
-    expect(parseOceanBaseTinyIntBoolean(null)).toBeNull();
-    expect(parseOceanBaseTinyIntBoolean(undefined)).toBeUndefined();
     expect(parseOceanBaseTinyIntBoolean(2)).toBe(2);
     expect(parseOceanBaseTinyIntBoolean(-1)).toBe(-1);
     expect(parseOceanBaseTinyIntBoolean(Number.NaN)).toBeNaN();
-    expect(Reflect.apply(parseOceanBaseTinyIntBoolean, undefined, ['1'])).toBe('1');
+    expect(parseOceanBaseTinyIntBoolean('1')).toBe('1');
 
     txManaged.dispose('committed');
   });
