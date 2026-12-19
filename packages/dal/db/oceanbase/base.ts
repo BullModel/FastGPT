@@ -490,11 +490,17 @@ export abstract class OceanBaseRepositoryBase<
 
   /**
    * 捕获 OceanBase `1062` / `ER_DUP_ENTRY` 并复用共享 `withUniqueConflict` 映射为 `DbUniqueConflictError`：
-   * 实际表与约束名优先取服务端驱动证据（`driverTarget`），仅驱动未提供时才回退调用方写入目标表与逻辑提示，避免覆盖服务端证据。
+   * - 传入 `resolveConstraint` 时以其返回值（含显式 `undefined`）覆盖逻辑 `constraint`，同时保留原始 `cause` 供底层物理键诊断；
+   * - 未传入时，实际表与约束名优先取服务端驱动证据（`driverTarget`），仅驱动未提供时才回退调用方写入目标表与逻辑提示，避免覆盖服务端证据。
    */
   protected override async withUniqueConflict<T>(
     run: () => Promise<T>,
-    options?: { table?: string; constraint?: string; message?: string }
+    options?: {
+      table?: string;
+      constraint?: string;
+      message?: string;
+      resolveConstraint?: (target: { table?: string; keyName?: string }) => string | undefined;
+    }
   ): Promise<T> {
     try {
       return await run();
@@ -505,6 +511,32 @@ export abstract class OceanBaseRepositoryBase<
       const driverTarget = extractOceanBaseDuplicateKeyTarget(error);
       const existingTable = error instanceof DbUniqueConflictError ? error.table : undefined;
       const table = driverTarget?.table ?? options?.table ?? existingTable ?? this.tableName;
+      if (options?.resolveConstraint !== undefined) {
+        const constraint = options.resolveConstraint({
+          table: driverTarget?.table,
+          keyName: driverTarget?.keyName
+        });
+        // 已是同表/同逻辑约束/同消息的 DbUniqueConflictError 时直接透传，避免重复嵌套包装。
+        if (
+          error instanceof DbUniqueConflictError &&
+          error.table === table &&
+          error.constraint === constraint &&
+          (options.message === undefined || error.message === options.message)
+        ) {
+          throw error;
+        }
+        // 不经共享 wrapUniqueConflict，避免其 `constraint ?? error.constraint` 在显式返回 undefined 时保留旧物理键名。
+        throw new DbUniqueConflictError({
+          ...(options.message !== undefined
+            ? { message: options.message }
+            : error instanceof DbUniqueConflictError
+              ? { message: error.message }
+              : {}),
+          table,
+          constraint,
+          cause: error
+        });
+      }
       const constraint = driverTarget?.keyName ?? options?.constraint;
       return wrapUniqueConflict({
         table,
