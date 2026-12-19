@@ -97,12 +97,9 @@ export const createMemoryS3AccessLinkStores = (): MemoryS3AccessLinkStores => {
       });
     },
     touchLeases: async (params) => {
-      let matchedCount = 0;
       params.forEach(({ aliasId, purgeAt, lastIssuedAt }) => {
         const record = downloadAliases.get(aliasId);
-        // 与真实存储一致：缺失或已过期记录不可通过续租复活。
-        if (!record || record.purgeAt.getTime() <= lastIssuedAt.getTime()) return;
-        matchedCount += 1;
+        if (!record) return;
         downloadAliases.set(aliasId, {
           ...record,
           purgeAt: record.purgeAt.getTime() > purgeAt.getTime() ? record.purgeAt : purgeAt,
@@ -110,7 +107,6 @@ export const createMemoryS3AccessLinkStores = (): MemoryS3AccessLinkStores => {
           updateTime: lastIssuedAt
         });
       });
-      return matchedCount;
     },
     disableByAliasId: async ({ aliasId, disabledAt }) => {
       const record = downloadAliases.get(aliasId);

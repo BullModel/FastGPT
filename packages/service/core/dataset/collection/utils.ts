@@ -3,10 +3,6 @@ import { isProVersion } from '../../../common/system/constants';
 import { getLogger, LogCategories } from '../../../common/logger';
 import type { DbSession } from '@fastgpt/dal/db/types';
 import { runInTransaction } from '@fastgpt/dal/db/transaction';
-import {
-  runInTransactionWithRepoExpansion,
-  TxRepoDeclarationMismatchError
-} from '../../../common/db/runInTransactionWithRepoExpansion';
 import { injectRepo } from '@fastgpt/dal/db/container';
 import {
   DbTransactionConflictError,
@@ -47,10 +43,7 @@ import {
 import { ApiHttpError } from '../../../common/http/apiError';
 import { getS3DatasetSource } from '../../../common/s3/sources/dataset';
 import { scheduleS3Deletion } from '../../../common/s3/utils';
-import {
-  getDeletableParseRawTextS3Key,
-  scheduleParseRawTextDeletion
-} from '../training/mongo/progress';
+import { scheduleParseRawTextDeletion } from '../training/mongo/progress';
 import { getTeamModelHandle } from '../../ai/model/catalog/service';
 import { getDatasetModelReference } from '../model';
 import { readDatasetSourceRawText } from '../read';
@@ -605,31 +598,22 @@ export const syncCollection = async (
       return (await applyMatchedLandedContent(currentSnapshot)).result;
     }
 
-    const needsRevertParseS3Ttl = (doc: DatasetCollectionDTO) =>
-      Boolean(
-        doc.training?.parse &&
-        !doc.training.parse.parseRunId &&
-        getDeletableParseRawTextS3Key({
-          key: doc.training.parse.rawTextS3Key,
-          fileId: doc.fileId,
-          datasetId
-        })
-      );
-    const revertOutcome = await runInTransactionWithRepoExpansion({
-      baseRepos: [DatasetCollectionRepoToken, DatasetDataRepoToken, DatasetQaTrainingRepoToken],
-      extraRepos: [S3TtlRepoToken],
-      initiallyExpanded: needsRevertParseS3Ttl(currentSnapshot),
-      timeoutScope: 'commit',
-      run: async ({ tx, expanded }) => {
+    const revertOutcome = await runInTransaction(
+      async (tx) => {
         const latest = await readSyncTarget(tx);
         if (!hasMatchedContent(latest)) return null;
-        // 事务内最新状态若会执行 scheduleParseRawTextDeletion 且未声明 S3TtlRepoToken，先回滚再补声明重跑。
-        if (!expanded && needsRevertParseS3Ttl(latest)) {
-          throw new TxRepoDeclarationMismatchError();
-        }
         return applyMatchedLandedContent(latest, tx);
+      },
+      {
+        repos: [
+          DatasetCollectionRepoToken,
+          DatasetDataRepoToken,
+          DatasetQaTrainingRepoToken,
+          S3TtlRepoToken
+        ],
+        timeoutScope: 'commit'
       }
-    });
+    );
     if (revertOutcome) {
       if (revertOutcome.needsWakeup) {
         await enqueueDatasetTrainingBatch({ teamId, collectionIds: [collectionId] });

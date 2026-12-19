@@ -1,4 +1,4 @@
-import { sql } from 'kysely';
+import { CompiledQuery, sql } from 'kysely';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Types, type Model } from 'mongoose';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
@@ -1737,6 +1737,122 @@ describe.each(backends)('S3TtlRepository contract ($name)', (backend) => {
     expect(seenTieIds).toHaveLength(5000);
     expect(new Set(seenTieIds).size).toBe(5000);
   });
+
+  it('uses declared OceanBase indexes across findExpired, findPendingKeys, findKeysByPrefix range OR, and deleteByKey (EXPLAIN)', async () => {
+    if (ctx.dialect !== 'oceanbase') {
+      return;
+    }
+    const obDb = getOceanBaseExecutor<S3TtlDatabase>({ datasource: 'main' });
+    const baseExpiredMs = new Date('2026-01-01T00:00:00.000Z').getTime();
+    await obDb
+      .insertInto(S3TtlTableName)
+      .values(
+        Array.from({ length: 120 }, (_, i) => ({
+          _id: createEntityId(),
+          bucket_name: i % 3 === 0 ? 'fastgpt-public' : 'fastgpt-private',
+          minio_key:
+            i < 10
+              ? `tool-spill/app/a1/chat1/sp_${String(i).padStart(4, '0')}.gz`
+              : i < 20
+                ? `tool-spill/app/a1/chat2/sp_${String(i).padStart(4, '0')}.gz`
+                : `explain/other-${String(i).padStart(4, '0')}.bin`,
+          keys_json: null,
+          prefix_key: null,
+          expired_time: new Date(baseExpiredMs + i * 1000),
+          multipart_upload_id: null,
+          multipart_json: null,
+          deleting: 0
+        }))
+      )
+      .execute();
+    await sql`ANALYZE TABLE ${sql.table(S3TtlTableName)}`.execute(obDb);
+
+    const explainCapturedQueries = async (run: () => Promise<unknown>): Promise<string[]> => {
+      const executor = obDb.getExecutor();
+      const executeSpy = vi.spyOn(executor, 'executeQuery');
+      const captured: CompiledQuery[] = [];
+      try {
+        await run();
+        for (const call of executeSpy.mock.calls) {
+          if (call[0] !== undefined) {
+            captured.push(call[0]);
+          }
+        }
+      } finally {
+        executeSpy.mockRestore();
+      }
+      const plans: string[] = [];
+      for (const query of captured) {
+        const explainResult = await obDb.executeQuery<Record<string, unknown>>(
+          CompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
+        );
+        plans.push(JSON.stringify(explainResult.rows));
+      }
+      return plans;
+    };
+
+    const cutoff = new Date(baseExpiredMs + 50_000);
+    const findExpiredPlans = await explainCapturedQueries(() =>
+      repo.findExpired({ before: cutoff, limit: 10 })
+    );
+    expect(findExpiredPlans).toHaveLength(1);
+    expect(findExpiredPlans[0]).toContain('fg_s3_ttls_expired_time_id');
+    expect(findExpiredPlans[0]).not.toContain('TABLE FULL SCAN');
+
+    const firstExpiredPage = await repo.findExpired({ before: cutoff, limit: 10 });
+    expect(firstExpiredPage.nextCursor).toBeDefined();
+    const findExpiredPage2Plans = await explainCapturedQueries(() =>
+      repo.findExpired({ before: cutoff, cursor: firstExpiredPage.nextCursor, limit: 10 })
+    );
+    expect(findExpiredPage2Plans).toHaveLength(1);
+    expect(findExpiredPage2Plans[0]).toContain('fg_s3_ttls_expired_time_id');
+    expect(findExpiredPage2Plans[0]).not.toContain('TABLE FULL SCAN');
+
+    const pendingPlans = await explainCapturedQueries(() =>
+      repo.findPendingKeys({
+        bucketName: 'fastgpt-private',
+        keys: ['explain/other-0025.bin']
+      })
+    );
+    expect(pendingPlans).toHaveLength(1);
+    expect(pendingPlans[0]).toContain('fg_s3_ttls_bucket_key');
+    expect(pendingPlans[0]).not.toContain('TABLE FULL SCAN');
+
+    const singlePrefixPlans = await explainCapturedQueries(() =>
+      repo.findKeysByPrefix({
+        bucketName: 'fastgpt-private',
+        prefix: 'tool-spill/app/a1/chat1/',
+        limit: 5
+      })
+    );
+    expect(singlePrefixPlans).toHaveLength(1);
+    expect(singlePrefixPlans[0]).toContain('fg_s3_ttls_bucket_key');
+    expect(singlePrefixPlans[0]).not.toContain('TABLE FULL SCAN');
+
+    const multiPrefixPlans = await explainCapturedQueries(() =>
+      repo.findKeysByPrefix({
+        bucketName: 'fastgpt-private',
+        prefix: ['tool-spill/app/a1/chat1/', 'tool-spill/app/a1/chat2/'],
+        afterKey: 'tool-spill/app/a1/chat1/sp_0002.gz',
+        limit: 5
+      })
+    );
+    expect(multiPrefixPlans).toHaveLength(1);
+    expect(multiPrefixPlans[0]).toContain('fg_s3_ttls_bucket_key');
+    expect(multiPrefixPlans[0]).not.toContain('TABLE FULL SCAN');
+
+    const deleteKeyPlans = await explainCapturedQueries(() =>
+      repo.deleteByKey({
+        bucketName: 'fastgpt-private',
+        minioKey: 'explain/other-0025.bin'
+      })
+    );
+    expect(deleteKeyPlans.length).toBeGreaterThanOrEqual(1);
+    for (const plan of deleteKeyPlans) {
+      expect(plan).toContain('fg_s3_ttls_bucket_key');
+      expect(plan).not.toContain('TABLE FULL SCAN');
+    }
+  });
 });
 
 describe('S3TtlRepository OceanBase DDL & L0 SQL behavior', () => {
@@ -1767,8 +1883,8 @@ describe('S3TtlRepository OceanBase DDL & L0 SQL behavior', () => {
 
     const { db, queries } = createMockOceanBaseKysely((q) => {
       const normalized = q.sql.toLowerCase();
-      if (normalized.startsWith('select utc_timestamp(3) as `db_now`')) {
-        return { rows: [{ db_now: now }] };
+      if (normalized.includes('utc_timestamp(3)') && normalized.includes('now_utc')) {
+        return { rows: [{ now_utc: now }] };
       }
       if (normalized.startsWith('insert into `s3_ttls`')) {
         return { rows: [], numAffectedRows: 1n };

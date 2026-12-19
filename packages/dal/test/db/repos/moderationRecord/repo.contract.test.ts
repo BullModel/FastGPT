@@ -1,3 +1,4 @@
+import { CompiledQuery, sql } from 'kysely';
 import { Types, type Model } from 'mongoose';
 import { z } from 'zod';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1154,6 +1155,108 @@ describe('ModerationRecordRepository dual-engine live contract (MongoDB + option
           total: 0,
           list: []
         });
+      });
+
+      it('uses declared OceanBase indexes across findById and findPage filters (EXPLAIN)', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const obDb = getOceanBaseExecutor<ModerationRecordDatabase>({ datasource: 'main' });
+        const baseMs = Date.UTC(2026, 10, 30, 0, 0, 0);
+        const verdicts = ['pass', 'suspected', 'block', 'error'] as const;
+        const stages = [
+          ModerationStageEnum.entry,
+          ModerationStageEnum.modelInput,
+          ModerationStageEnum.output
+        ] as const;
+        const actions = [
+          ModerationActionEnum.pass,
+          ModerationActionEnum.replace,
+          ModerationActionEnum.block
+        ] as const;
+        const targetId = createEntityId();
+
+        await obDb
+          .insertInto(ModerationRecordTableName)
+          .values(
+            Array.from({ length: 180 }, (_, index) => ({
+              _id: index === 0 ? targetId : createEntityId(),
+              team_id: `team-${index % 12}`,
+              app_id: `app-${index % 15}`,
+              stage: stages[index % stages.length]!,
+              verdict: verdicts[index % verdicts.length]!,
+              action_taken: actions[index % actions.length]!,
+              create_time: new Date(baseMs + index * 1000),
+              detail: JSON.stringify({ content: `sample-${index}`, keywords: [], hits: [] })
+            }))
+          )
+          .execute();
+        await sql`ANALYZE TABLE ${sql.table(ModerationRecordTableName)}`.execute(obDb);
+
+        const explainCapturedQueries = async (
+          run: () => Promise<unknown>
+        ): Promise<Array<{ sql: string; plan: string }>> => {
+          const executor = obDb.getExecutor();
+          const executeSpy = vi.spyOn(executor, 'executeQuery');
+          const captured: CompiledQuery[] = [];
+          try {
+            await run();
+            for (const call of executeSpy.mock.calls) {
+              if (call[0] !== undefined) {
+                captured.push(call[0]);
+              }
+            }
+          } finally {
+            executeSpy.mockRestore();
+          }
+          const results: Array<{ sql: string; plan: string }> = [];
+          for (const query of captured) {
+            const explainResult = await obDb.executeQuery<Record<string, unknown>>(
+              CompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
+            );
+            results.push({ sql: query.sql, plan: JSON.stringify(explainResult.rows) });
+          }
+          return results;
+        };
+
+        const byIdPlans = await explainCapturedQueries(() => repo.findById({ id: targetId }));
+        expect(byIdPlans).toHaveLength(1);
+        expect(byIdPlans[0]?.plan).not.toContain('TABLE FULL SCAN');
+
+        const cases = [
+          { filter: {}, expectedIndex: 'fg_mod_rec_ctime_id' },
+          { filter: { teamId: 'team-3' }, expectedIndex: 'fg_mod_rec_team_ctime_id' },
+          { filter: { appId: 'app-7' }, expectedIndex: 'fg_mod_rec_app_ctime_id' },
+          {
+            filter: { stage: ModerationStageEnum.output },
+            expectedIndex: 'fg_mod_rec_stage_ctime_id'
+          },
+          { filter: { verdict: 'block' }, expectedIndex: 'fg_mod_rec_verdict_ctime_id' },
+          {
+            filter: { actionTaken: ModerationActionEnum.block },
+            expectedIndex: 'fg_mod_rec_action_ctime_id'
+          }
+        ] as const;
+
+        for (const { filter, expectedIndex } of cases) {
+          const queryPlans = await explainCapturedQueries(() =>
+            repo.findPage({ filter, offset: 0, limit: 20 })
+          );
+          const listPlan = queryPlans.find((item) => item.sql.toLowerCase().includes('order by'));
+          expect(listPlan, `missing list query for ${JSON.stringify(filter)}`).toBeDefined();
+          expect(listPlan!.plan).toContain(expectedIndex);
+          expect(listPlan!.plan).not.toContain('|SORT');
+          if (Object.keys(filter).length === 0) {
+            // 无筛选全表按时间倒序分页：OceanBase 对无范围界限的索引倒扫也标注 TABLE FULL SCAN，
+            // 需确认命中 fg_mod_rec_ctime_id 索引并带 Reverse + limit 下推，而非裸主表全扫。
+            expect(listPlan!.plan).toContain('fg_mod_rec_ctime_id,Reverse');
+            expect(listPlan!.plan).not.toMatch(
+              /TABLE FULL SCAN\s*\|\s*system_moderation_records\s*\|/
+            );
+          } else {
+            expect(listPlan!.plan).not.toContain('TABLE FULL SCAN');
+          }
+        }
       });
     });
   }

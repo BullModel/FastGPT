@@ -1,7 +1,7 @@
 import { sql, type Kysely } from 'kysely';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { DbError, DbUniqueConflictError } from '../../../errors';
-import { OceanBaseRepositoryBase, readOceanBaseUtcServerTime } from '../../../oceanbase/base';
+import { OceanBaseRepositoryBase } from '../../../oceanbase/base';
 import { clampQueryLimit, PersistedDateSchema } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
 import type { DbSession } from '../../../types';
@@ -193,7 +193,7 @@ export class OceanBaseS3DownloadAliasRepository
     if (uniqueKeys.length === 0) {
       return {
         items: [],
-        serverTime: await readOceanBaseUtcServerTime(executor)
+        serverTime: await this.getServerTime(tx)
       };
     }
 
@@ -260,7 +260,7 @@ export class OceanBaseS3DownloadAliasRepository
 
     return {
       items: this.parseList(rawMappedRows),
-      serverTime: dbNow ?? (await readOceanBaseUtcServerTime(executor))
+      serverTime: dbNow ?? (await this.getServerTime(tx))
     };
   }
 
@@ -392,16 +392,15 @@ export class OceanBaseS3DownloadAliasRepository
   }: {
     items: TouchS3DownloadAliasLeaseInput[];
     tx?: DbSession;
-  }): Promise<number> {
+  }): Promise<void> {
     const executor = this.db(tx);
     if (items.length === 0) {
-      return 0;
+      return;
     }
 
     const parsedItems = items.map((item) => TouchS3DownloadAliasLeaseSchema.parse(item));
-    let matchedCount = 0;
     for (const item of parsedItems) {
-      const res = await executor
+      await executor
         .updateTable(S3DownloadAliasTableName)
         .set({
           update_time: item.lastIssuedAt,
@@ -412,9 +411,7 @@ export class OceanBaseS3DownloadAliasRepository
         // 无 TTL 后台清理引擎下未物理清除的已过期别名禁止通过续租复活。
         .where('purge_at', '>', sql<Date>`UTC_TIMESTAMP(3)`)
         .executeTakeFirst();
-      matchedCount += Number(res.numUpdatedRows ?? 0n);
     }
-    return matchedCount;
   }
 
   async disableByAliasId({
@@ -486,7 +483,7 @@ export class OceanBaseS3DownloadAliasRepository
       defaultLimit: DEFAULT_S3_DOWNLOAD_ALIAS_DELETE_BATCH_LIMIT,
       maxLimit: MAX_OCEANBASE_DELETE_BATCH_LIMIT
     });
-    const cutoff = validBefore ?? (await readOceanBaseUtcServerTime(executor));
+    const cutoff = validBefore ?? (await this.getServerTime(tx));
 
     const res = await executor
       .deleteFrom(S3DownloadAliasTableName)

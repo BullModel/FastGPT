@@ -28,7 +28,6 @@ import { syncSiteAvatarLifecycle } from '@/service/common/system/syncSiteAvatarL
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import {
   getS3AvatarSource,
-  S3AvatarSource,
   SiteAvatarReferenceUnavailableError
 } from '@fastgpt/service/common/s3/sources/avatar';
 import {
@@ -164,7 +163,6 @@ async function handler(
   // 旧删除任务可能已经领取/正在删除原对象；新配置只引用复制件，避免与旧任务共享同一 key。
   // 复制件带 24h 临时 TTL，保存成功后由生命周期同步移除；保存失败则由 TTL 回收。
   let itemsToSave = items;
-  let hasManagedSiteAvatarChange = false;
   if ((siteItem && previousSiteConfig) || (authAvatarItem && previousAuthConfig)) {
     const previousAvatarFields: SiteAvatarFields = {
       ...(previousSiteConfig ?? {}),
@@ -186,13 +184,6 @@ async function handler(
     };
     const previousRefs = getSiteAvatarRefs(previousAvatarFields);
     const nextRefs = getSiteAvatarRefs(nextAvatarFields);
-    hasManagedSiteAvatarChange =
-      [...nextRefs].some(
-        (avatar) => !previousRefs.has(avatar) && Boolean(S3AvatarSource.extractManagedKey(avatar))
-      ) ||
-      [...previousRefs].some(
-        (avatar) => !nextRefs.has(avatar) && Boolean(S3AvatarSource.extractManagedKey(avatar))
-      );
     const newRefs = [...nextRefs].filter(
       (avatar) => !previousRefs.has(avatar) && isSiteAvatarUrl(avatar)
     );
@@ -236,7 +227,7 @@ async function handler(
     actor: { actor: 'admin' as const, userId: auth.userId },
     ...(shouldSyncSiteAvatars
       ? {
-          ...(hasManagedSiteAvatarChange ? { afterWriteRepos: [S3TtlRepoToken] } : {}),
+          afterWriteRepos: [S3TtlRepoToken],
           afterWrite: async ({ results: committedConfigs, tx }) => {
             const currentSite = committedConfigs.find((result) => result.domain === 'site');
             const currentAuth = committedConfigs.find((result) => result.domain === 'auth');

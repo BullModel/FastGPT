@@ -58,7 +58,7 @@ export const createS3DownloadAliasStore = (
     }
   },
   touchLeases: async (params) => {
-    return service.touchLeases({ items: params });
+    await service.touchLeases({ items: params });
   },
   disableByAliasId: async ({ aliasId, disabledAt }) => {
     await service.disableByAliasId({ aliasId, disabledAt });

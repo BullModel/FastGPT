@@ -9,11 +9,8 @@ import {
 } from '@fastgpt/global/openapi/core/dataset/api';
 import { ManagePermissionVal } from '@fastgpt/global/support/permission/constant';
 import type { ApiRequestProps } from '@fastgpt/next/type';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
 import type { DbSession } from '@fastgpt/dal/db/types';
-import {
-  runInTransactionWithRepoExpansion,
-  TxRepoDeclarationMismatchError
-} from '@fastgpt/service/common/db/runInTransactionWithRepoExpansion';
 import { getTeamModelHandle } from '@fastgpt/service/core/ai/model/catalog/service';
 import {
   computeDatasetModelIssues,
@@ -44,7 +41,7 @@ import { ZodError } from 'zod';
 import { moveDataset } from '@/service/core/dataset/move';
 import { isEmptyModelValue } from '@fastgpt/global/core/ai/model/reference';
 import { computedCollectionChunkSettings } from '@fastgpt/global/core/dataset/training/utils';
-import { getS3AvatarSource, S3AvatarSource } from '@fastgpt/service/common/s3/sources/avatar';
+import { getS3AvatarSource } from '@fastgpt/service/common/s3/sources/avatar';
 import { isInternalAddress, PRIVATE_URL_TEXT } from '@fastgpt/service/common/system/utils';
 import {
   ApiRequestInputParseError,
@@ -234,13 +231,7 @@ async function handler(req: ApiRequestProps<UpdateDatasetBody>) {
   });
 
   const datasetRepo = injectRepo(DatasetRepoToken);
-  const hasManagedAvatarChange = S3AvatarSource.needsManagedAvatarRefresh(avatar, dataset.avatar);
-  const mayEnableCollectionPermission =
-    dataset.type !== DatasetTypeEnum.folder &&
-    dataset.collectionPermissionEnabled !== true &&
-    (apiDatasetServer?.permissionSync === true ||
-      dataset.apiDatasetServer?.permissionSync === true);
-  const onUpdate = async (tx: DbSession, declareCollectionPermission: boolean) => {
+  const onUpdate = async (tx: DbSession) => {
     // 资源范围以 dataset 归属为准：root 可以跨团队，用 header 的 teamId 锁不到目标库。
     const datasetTeamId = String(dataset.teamId);
     // 事务外的 dataset 快照可能已被并发关闭改写：用旧开关决策会跳过物化却提交
@@ -280,9 +271,6 @@ async function handler(req: ApiRequestProps<UpdateDatasetBody>) {
 
     // 开启开关与全库物化必须同一事务提交，否则读路径会看到「已开启但未物化」的整库不可见状态。
     // 按设计顺序先开 collection 权限，再写 apiDatasetServer。
-    if (!declareCollectionPermission && needsEnableCollectionPermission) {
-      throw new TxRepoDeclarationMismatchError();
-    }
     if (needsEnableCollectionPermission) {
       await enableDatasetCollectionPermissions({
         teamId: datasetTeamId,
@@ -374,21 +362,17 @@ async function handler(req: ApiRequestProps<UpdateDatasetBody>) {
       });
     }
 
-    if (hasManagedAvatarChange) {
-      await getS3AvatarSource().refreshAvatar(avatar, dataset.avatar, tx);
-    }
+    await getS3AvatarSource().refreshAvatar(avatar, dataset.avatar, tx);
   };
 
-  await runInTransactionWithRepoExpansion({
-    baseRepos: [
+  await runInTransaction((tx) => onUpdate(tx), {
+    repos: [
       DatasetRepoToken,
-      ...(syncAll !== undefined ? [DatasetCollectionRepoToken] : []),
-      ...(hasManagedAvatarChange ? [S3TtlRepoToken] : [])
+      DatasetCollectionRepoToken,
+      ResourcePermissionRepoToken,
+      S3TtlRepoToken
     ],
-    extraRepos: [DatasetCollectionRepoToken, ResourcePermissionRepoToken],
-    initiallyExpanded: mayEnableCollectionPermission,
-    timeoutScope: 'commit',
-    run: ({ tx, expanded }) => onUpdate(tx, expanded)
+    timeoutScope: 'commit'
   });
 
   if (typeof autoSync === 'boolean') await refreshDatasetSyncSchedule(String(id));

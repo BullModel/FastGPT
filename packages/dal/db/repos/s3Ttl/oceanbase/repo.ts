@@ -2,11 +2,7 @@ import { sql, type Selectable } from 'kysely';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { isPlainRecord } from '@fastgpt/global/common/system/utils';
 import { DbError } from '../../../errors';
-import {
-  OceanBaseRepositoryBase,
-  parseOceanBaseJsonColumn,
-  readOceanBaseUtcServerTime
-} from '../../../oceanbase/base';
+import { OceanBaseRepositoryBase, parseOceanBaseJsonColumn } from '../../../oceanbase/base';
 import { clampQueryLimit, dedupeNonEmptyStrings } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
 import type { DbSession } from '../../../types';
@@ -305,80 +301,76 @@ export class OceanBaseS3TtlRepository
     tx,
     ...input
   }: ExtendS3TtlExpirationInput & { tx?: DbSession }): Promise<S3TtlDomainDTO> {
-    // 先校验传入 tx 与当前 runtime 方言/数据源一致性，再校验业务输入。
-    const initialExecutor = this.db(tx);
+    // 首行先校验传入 tx 与当前 runtime 方言/数据源一致性，再校验业务输入。
+    const writeTx = this.prepareWriteTx(tx);
     const parsed = ExtendS3TtlExpirationInputSchema.parse(input);
-    // 复用基类 runWithTx 统一校验外部 tx 或按当前活跃 Runtime 开启隐式事务；
+    // 复用基类 prepareWriteTx 统一校验外部 tx 或按当前活跃 Runtime 开启隐式事务；
     // 同一事务内先用阻塞 FOR UPDATE 锁定首个普通对象 TTL 再按 _id 精确更新与回读，
     // 避免与并发 deleteByKey 升格清理交错时因中间行消失误补插幽灵 TTL 或同键多行下返回错行。
-    return this.runWithTx({
-      tx,
-      executor: initialExecutor,
-      fn: async (executor, activeTx) => {
-        const locked = await this.selectForUpdate({
-          tx: activeTx,
-          limit: 1,
-          skipLocked: false,
-          buildQuery: (db) =>
-            db
-              .selectFrom(S3TtlTableName)
-              .selectAll()
-              .where('bucket_name', '=', parsed.bucketName)
-              .where('minio_key', '=', parsed.minioKey)
-              .where('multipart_upload_id', 'is', null)
-              .where('multipart_json', 'is', null)
-              .orderBy('_id', 'asc')
-        });
-
-        const existing = locked[0];
-        if (existing !== undefined) {
-          await executor
-            .updateTable(S3TtlTableName)
-            .set({
-              expired_time: sql<Date>`LEAST(\`expired_time\`, ${parsed.expiredTime})`
-            })
-            .where('_id', '=', existing._id)
-            .executeTakeFirst();
-
-          const reloaded = await executor
+    return writeTx.run(async (executor, activeTx) => {
+      const locked = await this.selectForUpdate({
+        tx: activeTx,
+        limit: 1,
+        skipLocked: false,
+        buildQuery: (db) =>
+          db
             .selectFrom(S3TtlTableName)
             .selectAll()
-            .where('_id', '=', existing._id)
-            .executeTakeFirst();
-          if (reloaded === undefined) {
-            throw new DbError({
-              code: 'DB_OPERATION_FAILED',
-              message: `Locked "${this.tableName}" row "${existing._id}" disappeared before reload in expireNowUpsert`
-            });
-          }
-          return this.parseRow(this.mapRow(reloaded));
+            .where('bucket_name', '=', parsed.bucketName)
+            .where('minio_key', '=', parsed.minioKey)
+            .where('multipart_upload_id', 'is', null)
+            .where('multipart_json', 'is', null)
+            .orderBy('_id', 'asc')
+      });
+
+      const existing = locked[0];
+      if (existing !== undefined) {
+        await executor
+          .updateTable(S3TtlTableName)
+          .set({
+            expired_time: sql<Date>`LEAST(\`expired_time\`, ${parsed.expiredTime})`
+          })
+          .where('_id', '=', existing._id)
+          .executeTakeFirst();
+
+        const reloaded = await executor
+          .selectFrom(S3TtlTableName)
+          .selectAll()
+          .where('_id', '=', existing._id)
+          .executeTakeFirst();
+        if (reloaded === undefined) {
+          throw new DbError({
+            code: 'DB_OPERATION_FAILED',
+            message: `Locked "${this.tableName}" row "${existing._id}" disappeared before reload in expireNowUpsert`
+          });
         }
-
-        const id = createEntityId();
-        await this.withUniqueConflict(() =>
-          executor
-            .insertInto(S3TtlTableName)
-            .values({
-              _id: id,
-              bucket_name: parsed.bucketName,
-              minio_key: parsed.minioKey,
-              keys_json: null,
-              prefix_key: null,
-              expired_time: parsed.expiredTime,
-              multipart_upload_id: null,
-              multipart_json: null,
-              deleting: 0
-            })
-            .execute()
-        );
-
-        return this.parseRow({
-          _id: id,
-          bucketName: parsed.bucketName,
-          minioKey: parsed.minioKey,
-          expiredTime: parsed.expiredTime
-        });
+        return this.parseRow(this.mapRow(reloaded));
       }
+
+      const id = createEntityId();
+      await this.withUniqueConflict(() =>
+        executor
+          .insertInto(S3TtlTableName)
+          .values({
+            _id: id,
+            bucket_name: parsed.bucketName,
+            minio_key: parsed.minioKey,
+            keys_json: null,
+            prefix_key: null,
+            expired_time: parsed.expiredTime,
+            multipart_upload_id: null,
+            multipart_json: null,
+            deleting: 0
+          })
+          .execute()
+      );
+
+      return this.parseRow({
+        _id: id,
+        bucketName: parsed.bucketName,
+        minioKey: parsed.minioKey,
+        expiredTime: parsed.expiredTime
+      });
     });
   }
 
@@ -439,7 +431,7 @@ export class OceanBaseS3TtlRepository
   }: FindExpiredS3TtlInput & { tx?: DbSession } = {}): Promise<S3TtlExpiredBatchResult> {
     const executor = this.readDb({ tx });
     const parsed = FindExpiredS3TtlInputSchema.parse(input);
-    const serverTime = parsed.before ?? (await readOceanBaseUtcServerTime(executor));
+    const serverTime = parsed.before ?? (await this.getServerTime(tx));
     const safeLimit = clampQueryLimit(parsed.limit, {
       defaultLimit: 500,
       maxLimit: 1000

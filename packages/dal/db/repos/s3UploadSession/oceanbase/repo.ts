@@ -1,10 +1,6 @@
 import { sql, type Kysely, type Selectable } from 'kysely';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
-import {
-  OceanBaseRepositoryBase,
-  parseOceanBaseJsonColumn,
-  readOceanBaseUtcServerTime
-} from '../../../oceanbase/base';
+import { OceanBaseRepositoryBase, parseOceanBaseJsonColumn } from '../../../oceanbase/base';
 import { clampQueryLimit, PersistedDateSchema } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
 import type { DbSession } from '../../../types';
@@ -386,7 +382,7 @@ export class OceanBaseS3UploadSessionRepository
       defaultLimit: DEFAULT_S3_UPLOAD_SESSION_DELETE_BATCH_LIMIT,
       maxLimit: MAX_OCEANBASE_DELETE_BATCH_LIMIT
     });
-    const cutoff = validBefore ?? (await readOceanBaseUtcServerTime(executor));
+    const cutoff = validBefore ?? (await this.getServerTime(tx));
 
     const res = await executor
       .deleteFrom(S3UploadSessionTableName)

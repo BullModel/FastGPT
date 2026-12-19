@@ -1,4 +1,4 @@
-import { sql } from 'kysely';
+import { CompiledQuery, sql } from 'kysely';
 import { Types, type Model } from 'mongoose';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
@@ -137,8 +137,8 @@ describe('S3UploadSessionRepository OceanBase DDL & L0 SQL behavior', () => {
         }
         return { rows: [], numAffectedRows: 1n };
       }
-      if (normalized.startsWith('select utc_timestamp(3) as `db_now`')) {
-        return { rows: [{ db_now: now }] };
+      if (normalized.startsWith('select utc_timestamp(3) as `now_utc`')) {
+        return { rows: [{ now_utc: now }] };
       }
       if (normalized.includes('where `token_hash` = ?')) {
         if (normalized.startsWith('update `s3_upload_sessions`')) {
@@ -1822,6 +1822,95 @@ describe('S3UploadSessionRepository dual-engine live contract (MongoDB + optiona
           findOneSpy.mockRestore();
           await rawSession.endSession();
         }
+      });
+
+      it('uses declared OceanBase indexes across primary query paths (EXPLAIN)', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const obDb = getOceanBaseExecutor<S3UploadSessionDatabase>({ datasource: 'main' });
+        const serverNow = await getCurrentServerNow('oceanbase');
+        const baseExpMs = serverNow.getTime() + 60 * 60 * 1000;
+        await obDb
+          .insertInto(S3UploadSessionTableName)
+          .values(
+            Array.from({ length: 80 }, (_, index) => ({
+              _id: createEntityId(),
+              token_hash: makeTokenHash(`explain-us-${index}-`),
+              bucket_name: index % 2 === 0 ? 'fastgpt-private' : 'fastgpt-public',
+              object_key: `explain/us-${index}.bin`,
+              max_size: 1024,
+              upload_policy: JSON.stringify({ defaultContentType: 'application/octet-stream' }),
+              file_hint: null,
+              metadata: null,
+              create_time: serverNow,
+              expires_at: new Date(baseExpMs + index * 1000),
+              used_at: null,
+              revoked_at: null,
+              multipart_upload_id: index === 0 ? 'mp-explain-0' : null,
+              multipart_part_size: index === 0 ? 512 : null,
+              multipart_total_size: index === 0 ? 1024 : null,
+              multipart_status: index === 0 ? 'active' : null,
+              multipart_completion_attempt_id: null,
+              multipart_completing_at: null,
+              multipart_completed_at: null,
+              multipart_aborted_at: null
+            }))
+          )
+          .execute();
+        await sql`ANALYZE TABLE ${sql.table(S3UploadSessionTableName)}`.execute(obDb);
+
+        const explainCapturedQueries = async (run: () => Promise<unknown>): Promise<string[]> => {
+          const executor = obDb.getExecutor();
+          const executeSpy = vi.spyOn(executor, 'executeQuery');
+          const captured: CompiledQuery[] = [];
+          try {
+            await run();
+            for (const call of executeSpy.mock.calls) {
+              if (call[0] !== undefined) {
+                captured.push(call[0]);
+              }
+            }
+          } finally {
+            executeSpy.mockRestore();
+          }
+          const plans: string[] = [];
+          for (const query of captured) {
+            const explainResult = await obDb.executeQuery<Record<string, unknown>>(
+              CompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
+            );
+            plans.push(JSON.stringify(explainResult.rows));
+          }
+          return plans;
+        };
+
+        const findPlans = await explainCapturedQueries(() =>
+          repo.findByTokenHash({ tokenHash: makeTokenHash('explain-us-0-') })
+        );
+        expect(findPlans).toHaveLength(1);
+        expect(findPlans[0]).toContain('fg_s3_us_token_hash');
+        expect(findPlans[0]).not.toContain('TABLE FULL SCAN');
+
+        const casPlans = await explainCapturedQueries(() =>
+          repo.markMultipartCompleting({
+            tokenHash: makeTokenHash('explain-us-0-'),
+            completionAttemptId: 'attempt-ob-explain-1',
+            leaseMs: 300_000
+          })
+        );
+        expect(casPlans).toHaveLength(1);
+        expect(casPlans[0]).toContain('fg_s3_us_token_hash');
+        expect(casPlans[0]).not.toContain('TABLE FULL SCAN');
+
+        const deleteExpiredPlans = await explainCapturedQueries(() =>
+          repo.deleteExpiredBefore({
+            before: new Date(baseExpMs - 1000),
+            limit: 10
+          })
+        );
+        expect(deleteExpiredPlans).toHaveLength(1);
+        expect(deleteExpiredPlans[0]).toContain('fg_s3_us_expires_at');
+        expect(deleteExpiredPlans[0]).not.toContain('TABLE FULL SCAN');
       });
     });
   }

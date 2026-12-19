@@ -1,4 +1,4 @@
-import { sql } from 'kysely';
+import { CompiledQuery, sql } from 'kysely';
 import { Types, type Model } from 'mongoose';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
@@ -152,8 +152,8 @@ describe('S3DownloadAliasRepository OceanBase DDL & L0 SQL behavior', () => {
         }
         return { rows: [], numAffectedRows: 1n };
       }
-      if (normalized.startsWith('select utc_timestamp(3) as `db_now`')) {
-        return { rows: [{ db_now: now }] };
+      if (normalized.startsWith('select utc_timestamp(3) as `now_utc`')) {
+        return { rows: [{ now_utc: now }] };
       }
       if (normalized.includes('where `alias_id` = ?')) {
         const aliasId = q.parameters[0];
@@ -295,12 +295,12 @@ describe('S3DownloadAliasRepository OceanBase DDL & L0 SQL behavior', () => {
     expect(followUpChunkQuery?.sql.toLowerCase()).toContain('where `alias_key` in');
     expect(followUpChunkQuery?.parameters[followUpChunkQuery.parameters.length - 1]).toEqual(now);
 
-    expect(await repo.touchLeases({ items: [] })).toBe(0);
+    expect(await repo.touchLeases({ items: [] })).toBeUndefined();
     expect(
       await repo.touchLeases({
         items: [{ aliasId: 'l0-alias-1', purgeAt, lastIssuedAt: now }]
       })
-    ).toBe(1);
+    ).toBeUndefined();
     expect(await repo.disableByAliasId({ aliasId: 'l0-alias-1', disabledAt: now })).toBe(true);
     expect(await repo.deleteByObjects({ bucketName: 'fastgpt-private', objectKeys: ['k'] })).toBe(
       2
@@ -1159,7 +1159,7 @@ describe('S3DownloadAliasRepository dual-engine live contract (MongoDB + optiona
           ]
         });
 
-        expect(await repo.touchLeases({ items: [] })).toBe(0);
+        expect(await repo.touchLeases({ items: [] })).toBeUndefined();
         expect(
           await repo.touchLeases({
             items: [
@@ -1167,13 +1167,13 @@ describe('S3DownloadAliasRepository dual-engine live contract (MongoDB + optiona
               { aliasId: a2!.aliasId, purgeAt: tOlder, lastIssuedAt: reissuedAt }
             ]
           })
-        ).toBe(2);
-        // 幂等续租（purgeAt 与 lastIssuedAt 均未变更）仍须命中返回 1（验证 OceanBase CLIENT_FOUND_ROWS 与 Mongo matchedCount 一致）
+        ).toBeUndefined();
+        // 幂等续租（purgeAt 与 lastIssuedAt 均未变更）保持幂等无异常
         expect(
           await repo.touchLeases({
             items: [{ aliasId: a1!.aliasId, purgeAt: tNewer, lastIssuedAt: reissuedAt }]
           })
-        ).toBe(1);
+        ).toBeUndefined();
 
         const afterTouch1 = await repo.findByAliasId({ aliasId: a1!.aliasId });
         const afterTouch2 = await repo.findByAliasId({ aliasId: a2!.aliasId });
@@ -1183,7 +1183,7 @@ describe('S3DownloadAliasRepository dual-engine live contract (MongoDB + optiona
         expect(afterTouch2?.purgeAt).toEqual(t0);
         expect(afterTouch2?.lastIssuedAt).toEqual(reissuedAt);
 
-        // 已过期但尚未物理清理的别名禁止通过 touchLeases 续租复活，且返回值只计入活跃行
+        // 已过期但尚未物理清理的别名禁止通过 touchLeases 续租复活
         const currentServerNow = await getCurrentServerNow(ctx.dialect);
         const expiredAliasPurgeAt = new Date(currentServerNow.getTime() - 2_000);
         const expiredAliasIssuedAt = new Date(currentServerNow.getTime() - 10_000);
@@ -1209,7 +1209,7 @@ describe('S3DownloadAliasRepository dual-engine live contract (MongoDB + optiona
               }
             ]
           })
-        ).toBe(0);
+        ).toBeUndefined();
         expect(
           await repo.touchLeases({
             items: [
@@ -1226,7 +1226,7 @@ describe('S3DownloadAliasRepository dual-engine live contract (MongoDB + optiona
               }
             ]
           })
-        ).toBe(1);
+        ).toBeUndefined();
         expect(await repo.findByAliasId({ aliasId: 'expired-touch-alias' })).toBeNull();
         if (ctx.dialect === 'mongo') {
           const rawDoc = await getDbRuntime()
@@ -1544,6 +1544,95 @@ describe('S3DownloadAliasRepository dual-engine live contract (MongoDB + optiona
           findOneAndUpdateSpy.mockRestore();
           await rawSession.endSession();
         }
+      });
+
+      it('uses declared OceanBase indexes across primary query paths including clock CTE LEFT JOIN', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const obDb = getOceanBaseExecutor<S3DownloadAliasDatabase>({ datasource: 'main' });
+        const serverNow = await getCurrentServerNow('oceanbase');
+        const basePurgeMs = serverNow.getTime() + 60 * 60 * 1000;
+        await obDb
+          .insertInto(S3DownloadAliasTableName)
+          .values(
+            Array.from({ length: 80 }, (_, index) => ({
+              _id: createEntityId(),
+              alias_id: `explain-alias-${index}`,
+              alias_key: makeAliasKey(`explain-key-${index}-`),
+              bucket_name: index % 2 === 0 ? 'fastgpt-private' : 'fastgpt-public',
+              object_key: `explain/obj-${index}`,
+              filename: null,
+              response_content_type: null,
+              create_time: serverNow,
+              update_time: serverNow,
+              last_issued_at: serverNow,
+              purge_at: new Date(basePurgeMs + index * 1000),
+              disabled_at: null
+            }))
+          )
+          .execute();
+        await sql`ANALYZE TABLE ${sql.table(S3DownloadAliasTableName)}`.execute(obDb);
+
+        const explainCapturedQueries = async (run: () => Promise<unknown>): Promise<string[]> => {
+          const executor = obDb.getExecutor();
+          const executeSpy = vi.spyOn(executor, 'executeQuery');
+          const captured: CompiledQuery[] = [];
+          try {
+            await run();
+            for (const call of executeSpy.mock.calls) {
+              if (call[0] !== undefined) {
+                captured.push(call[0]);
+              }
+            }
+          } finally {
+            executeSpy.mockRestore();
+          }
+          const plans: string[] = [];
+          for (const query of captured) {
+            const explainResult = await obDb.executeQuery<Record<string, unknown>>(
+              CompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
+            );
+            plans.push(JSON.stringify(explainResult.rows));
+          }
+          return plans;
+        };
+
+        const aliasIdPlans = await explainCapturedQueries(() =>
+          repo.findByAliasId({ aliasId: 'explain-alias-0' })
+        );
+        expect(aliasIdPlans).toHaveLength(1);
+        expect(aliasIdPlans[0]).toContain('fg_s3_da_alias_id');
+        expect(aliasIdPlans[0]).not.toContain('TABLE FULL SCAN');
+
+        const ctePlans = await explainCapturedQueries(() =>
+          repo.findByAliasKeysWithServerTime({
+            aliasKeys: [makeAliasKey('explain-key-0-'), makeAliasKey('explain-key-1-')]
+          })
+        );
+        expect(ctePlans).toHaveLength(1);
+        expect(ctePlans[0]).toContain('fg_s3_da_alias_key');
+        expect(ctePlans[0]).not.toMatch(/TABLE FULL SCAN\s*\|\s*s3_download_aliases/);
+
+        const deleteObjPlans = await explainCapturedQueries(() =>
+          repo.deleteByObjects({
+            bucketName: 'fastgpt-private',
+            objectKeys: ['explain/obj-0']
+          })
+        );
+        expect(deleteObjPlans).toHaveLength(1);
+        expect(deleteObjPlans[0]).toContain('fg_s3_da_bucket_obj');
+        expect(deleteObjPlans[0]).not.toContain('TABLE FULL SCAN');
+
+        const deleteExpiredPlans = await explainCapturedQueries(() =>
+          repo.deleteExpiredBefore({
+            before: new Date(basePurgeMs - 1000),
+            limit: 10
+          })
+        );
+        expect(deleteExpiredPlans).toHaveLength(1);
+        expect(deleteExpiredPlans[0]).toContain('fg_s3_da_purge_at');
+        expect(deleteExpiredPlans[0]).not.toContain('TABLE FULL SCAN');
       });
     });
   }

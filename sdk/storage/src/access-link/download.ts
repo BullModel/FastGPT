@@ -340,15 +340,10 @@ export const createDownloadUrlsHandler =
     });
     if (leasesToTouch.length > 0) {
       const touchLeaseStartedAt = performance.now();
-      let touchedCount: number | void;
       try {
-        touchedCount = await stores.downloadAlias.touchLeases(leasesToTouch);
+        await stores.downloadAlias.touchLeases(leasesToTouch);
       } finally {
         storeTouchLeaseDurationMs += performance.now() - touchLeaseStartedAt;
-      }
-      // 续租前若别名在读取与续租窗口内过期或被删除，严禁继续签名并签出必然报 DownloadAliasNotFound 的坏链接。
-      if (touchedCount !== undefined && touchedCount < leasesToTouch.length) {
-        throw new S3AccessLinkError(S3AccessLinkErrCode.downloadAliasNotFound);
       }
     }
 

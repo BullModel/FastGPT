@@ -826,7 +826,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
     }
   });
 
-  it('syncCollection rolls back and retries with S3TtlRepoToken when revert parse gains rawTextS3Key concurrently', async () => {
+  it('syncCollection statically declares S3TtlRepoToken on revert parse and fails closed before callback in hybrid mode', async () => {
     const { teamId, tmbId, datasetId, dataset } = await createTestDataset();
     const rawText = 'matched-sync-body';
     const rawTextHash = hashStr(rawText);
@@ -839,16 +839,16 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
           teamId,
           tmbId,
           datasetId,
-          name: 'sync-toctou-target',
-          nameSortKey: buildDatasetCollectionNameSortKey('sync-toctou-target'),
+          name: 'sync-static-repos-target',
+          nameSortKey: buildDatasetCollectionNameSortKey('sync-static-repos-target'),
           type: DatasetCollectionTypeEnum.link,
-          rawLink: 'https://example.com/toctou',
+          rawLink: 'https://example.com/static-repos',
           hashRawText: rawTextHash,
           training: {
             status: 'active',
             usageId,
             revision: 1,
-            parse: { status: 'active' }
+            parse: { status: 'active', rawTextS3Key: revertRawTextS3Key }
           }
         }
       ]
@@ -857,84 +857,40 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
 
     const { calls: txCalls } = spyOnRunInTransaction();
 
-    const origInjectRepo = dalContainer.injectRepo;
-    const cancelTrainingTaskSpy = vi.fn();
-    const injectSpy = vi.spyOn(dalContainer, 'injectRepo').mockImplementation(((
-      token: typeof DatasetCollectionRepoToken
-    ) => {
-      const repo = origInjectRepo(token);
-      if (token !== DatasetCollectionRepoToken) return repo;
-      return new Proxy(repo, {
-        get(target, prop, receiver) {
-          if (prop === 'cancelTrainingTask') {
-            return (...args: Parameters<typeof target.cancelTrainingTask>) => {
-              cancelTrainingTaskSpy(...args);
-              return target.cancelTrainingTask(...args);
-            };
-          }
-          if (prop === 'findById') {
-            return async (args: Parameters<typeof target.findById>[0]) => {
-              const doc = await target.findById(args);
-              if (!doc) return doc;
-              if (args.tx) {
-                return {
-                  ...doc,
-                  training: {
-                    ...doc.training!,
-                    parse: { status: 'active' as const, rawTextS3Key: revertRawTextS3Key }
-                  }
-                };
-              }
-              return doc;
-            };
-          }
-          return Reflect.get(target, prop, receiver);
-        }
-      });
-    }) as typeof dalContainer.injectRepo);
-
-    try {
-      // 混合模式下：第 1 次未声明 S3TtlRepoToken 在 cancelTrainingTask 前回滚；第 2 次补声明后在进回调前 fail-closed 拒绝。
-      await withHybridOceanBaseMongoRuntime(async () => {
-        await expect(
-          syncCollection(
-            {
-              ...collection,
-              dataset
-            },
-            { prefetchedSource: { rawText } }
-          )
-        ).rejects.toThrow(DbConfigurationError);
-      });
-      expect(txCalls).toHaveLength(2);
-      expect(txCalls[0]?.repos).not.toContain(S3TtlRepoToken);
-      expect(txCalls[0]?.callbackRan).toBe(true);
-      expect(txCalls[1]?.repos).toContain(S3TtlRepoToken);
-      expect(txCalls[1]?.callbackRan).toBe(false);
-      expect(cancelTrainingTaskSpy).not.toHaveBeenCalled();
-
-      // 纯 Mongo 模式下：第 1 次回滚，第 2 次补声明 S3TtlRepoToken 后成功撤销并登记 TTL。
-      txCalls.length = 0;
-      await syncCollection(
-        {
-          ...collection,
-          dataset
-        },
-        { prefetchedSource: { rawText } }
-      );
-      expect(txCalls).toHaveLength(2);
-      expect(txCalls[0]?.repos).not.toContain(S3TtlRepoToken);
-      expect(txCalls[1]?.repos).toContain(S3TtlRepoToken);
-      expect(cancelTrainingTaskSpy).toHaveBeenCalledTimes(1);
+    // 混合模式下：静态声明 S3TtlRepoToken，在进入回调前 fail-closed 拒绝，零 Mongo 写入。
+    await withHybridOceanBaseMongoRuntime(async () => {
       await expect(
-        injectRepo(S3TtlRepoToken).findPendingKeys({
-          bucketName: S3Buckets.private,
-          keys: [revertRawTextS3Key]
-        })
-      ).resolves.toEqual([revertRawTextS3Key]);
-    } finally {
-      injectSpy.mockRestore();
-    }
+        syncCollection(
+          {
+            ...collection,
+            dataset
+          },
+          { prefetchedSource: { rawText } }
+        )
+      ).rejects.toThrow(DbConfigurationError);
+    });
+    expect(txCalls).toHaveLength(1);
+    expect(txCalls[0]?.repos).toContain(S3TtlRepoToken);
+    expect(txCalls[0]?.callbackRan).toBe(false);
+
+    // 纯 Mongo 模式下：单次事务完成撤销并登记 TTL。
+    txCalls.length = 0;
+    await syncCollection(
+      {
+        ...collection,
+        dataset
+      },
+      { prefetchedSource: { rawText } }
+    );
+    expect(txCalls).toHaveLength(1);
+    expect(txCalls[0]?.repos).toContain(S3TtlRepoToken);
+    expect(txCalls[0]?.callbackRan).toBe(true);
+    await expect(
+      injectRepo(S3TtlRepoToken).findPendingKeys({
+        bucketName: S3Buckets.private,
+        keys: [revertRawTextS3Key]
+      })
+    ).resolves.toEqual([revertRawTextS3Key]);
     expect(
       await injectRepo(DatasetCollectionRepoToken).findById({ id: collectionId, teamId })
     ).not.toBeNull();

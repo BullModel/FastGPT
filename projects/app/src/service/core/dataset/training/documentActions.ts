@@ -5,11 +5,8 @@ import { documentIndexTrainingModes } from '@fastgpt/dal/db/repos/datasetData/re
 import { DatasetQaTrainingRepoToken } from '@fastgpt/dal/db/repos/datasetQaTraining/repo';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { VectorTaskRepoToken } from '@fastgpt/dal/db/repos/vectorTask/repo';
+import { runInTransaction } from '@fastgpt/dal/db/transaction';
 import type { DbSession } from '@fastgpt/dal/db/types';
-import {
-  runInTransactionWithRepoExpansion,
-  TxRepoDeclarationMismatchError
-} from '@fastgpt/service/common/db/runInTransactionWithRepoExpansion';
 import { TrainingModeEnum } from '@fastgpt/global/core/dataset/constants';
 import {
   DatasetDataIndexStageEnum,
@@ -25,11 +22,8 @@ import { isDatasetTrainingPausedStatus } from '@fastgpt/global/core/dataset/trai
 import { ApiHttpError } from '@fastgpt/service/common/http/apiError';
 import { getLogger, LogCategories } from '@fastgpt/service/common/logger';
 import { persistChunkImageReferences } from '@fastgpt/service/core/dataset/data/inlineImages/entity';
-import { getChunkImageReferences } from '@fastgpt/service/core/dataset/data/inlineImages/utils';
-import { isDeletableDatasetImageKey } from '@fastgpt/service/core/dataset/image/utils';
 import {
   cleanupDatasetParseChunksByRun,
-  getDeletableParseRawTextS3Key,
   scheduleParseRawTextDeletion
 } from '@fastgpt/service/core/dataset/training/mongo/progress';
 import { datasetQaTrainingService } from '@fastgpt/service/core/dataset/training/qaService';
@@ -43,23 +37,6 @@ import { deleteDatasetData } from '@/service/core/dataset/data/data';
 const logger = getLogger(LogCategories.MODULE.DATASET.TRAINING);
 
 type TrainingScope = { teamId: string; datasetId: string; collectionId: string };
-
-/** 与 deleteDatasetData 的 S3 TTL 触发条件保持一致，供预读与事务内复验共用。 */
-const hasDeletableCancelIndexS3Ttl = (
-  cancelIndex:
-    | {
-        indexStatus?: Parameters<typeof isDatasetDataDocumentTrainingStatus>[0];
-        imageId?: string;
-        datasetId: string;
-      }
-    | null
-    | undefined
-) =>
-  Boolean(
-    cancelIndex &&
-    !isDatasetDataDocumentTrainingStatus(cancelIndex.indexStatus) &&
-    isDeletableDatasetImageKey(cancelIndex.imageId, String(cancelIndex.datasetId))
-  );
 
 /** 通过公开的任务 ID 查询文档队列工作项。已完成的索引属于普通数据。 */
 export const findDocumentTrainingTask = async (id: string, scope?: TrainingScope) => {
@@ -150,46 +127,8 @@ const retryDocumentTrainingItems = async ({
 }: RetryDocumentTrainingWork) => {
   const { collectionId, teamId, datasetId } = scope;
   const editFields = taskId && edit && Object.keys(edit).length > 0 ? edit : undefined;
-  const mayTouchChunkImages = Boolean(
-    editFields &&
-    (editFields.q !== undefined || editFields.a !== undefined || imageUploadKeys?.length)
-  );
-  const hasKnownEditChunkImage =
-    Boolean(imageUploadKeys?.length) ||
-    Boolean(editFields && getChunkImageReferences([{ q: editFields.q, a: editFields.a }]).size > 0);
-  const needsExistingChunkImageCheck = mayTouchChunkImages && !hasKnownEditChunkImage;
-  const hasExistingChunkImage = needsExistingChunkImageCheck
-    ? Boolean(
-        await (async () => {
-          const existingData = await injectRepo(DatasetDataRepoToken).findEditableTrainingItem({
-            teamId: String(teamId),
-            datasetId: String(datasetId),
-            collectionId: String(collectionId),
-            taskId: String(taskId!),
-            onlyWithError: false
-          });
-          const existing =
-            existingData ??
-            (await datasetQaTrainingService.findOneEditable({
-              teamId: String(teamId),
-              datasetId: String(datasetId),
-              collectionId: String(collectionId),
-              taskId: String(taskId!),
-              includeActive: true
-            }));
-          // 与事务内传入 persistChunkImageReferences 的合并对象保持一致：
-          // 即使 editFields 同时覆盖了 q 和 a，既有 imageId/indexes 仍可能携带 chunk image；
-          // 反之若纯文本覆盖掉了旧的 q/a 图片引用且其余字段无图片，则不会触达 S3TtlRepoToken。
-          return existing && getChunkImageReferences([{ ...existing, ...editFields }]).size > 0;
-        })()
-      )
-    : false;
-  return runInTransactionWithRepoExpansion({
-    baseRepos: [DatasetCollectionRepoToken, DatasetDataRepoToken, DatasetQaTrainingRepoToken],
-    extraRepos: [S3TtlRepoToken],
-    initiallyExpanded: hasKnownEditChunkImage || hasExistingChunkImage,
-    timeoutScope: 'commit',
-    run: async ({ tx, expanded }) => {
+  return runInTransaction(
+    async (tx) => {
       const datasetCollectionRepo = injectRepo(DatasetCollectionRepoToken);
       const collection = await datasetCollectionRepo.lockTrainingForRetry({
         teamId: String(teamId),
@@ -248,12 +187,6 @@ const retryDocumentTrainingItems = async ({
             tx
           }));
         if (current) {
-          const needsS3Ttl =
-            Boolean(imageUploadKeys?.length) ||
-            getChunkImageReferences([{ ...current, ...editFields }]).size > 0;
-          if (!expanded && needsS3Ttl) {
-            throw new TxRepoDeclarationMismatchError();
-          }
           await persistChunkImageReferences({
             teamId: String(teamId),
             datasetId: String(datasetId),
@@ -317,8 +250,17 @@ const retryDocumentTrainingItems = async ({
         tx
       });
       return retryParse || dataModifiedCount > 0 || qaMatchedCount > 0;
+    },
+    {
+      repos: [
+        DatasetCollectionRepoToken,
+        DatasetDataRepoToken,
+        DatasetQaTrainingRepoToken,
+        S3TtlRepoToken
+      ],
+      timeoutScope: 'commit'
     }
-  });
+  );
 };
 
 export const retryDocumentTrainingWork = async (input: RetryDocumentTrainingWork) => {
@@ -367,7 +309,7 @@ export const retryDatasetDocumentTrainingWork = async ({
 
 /** 取消一项文档工作并使当前 Job 失去提交权，首次索引取消时仍保留分块。 */
 const executeCancelDocumentTrainingTask = async (
-  { scope, taskId, allowS3Ttl }: { scope: TrainingScope; taskId: string; allowS3Ttl: boolean },
+  { scope, taskId }: { scope: TrainingScope; taskId: string },
   tx: DbSession
 ): Promise<boolean> => {
   const { teamId, datasetId, collectionId } = scope;
@@ -410,22 +352,6 @@ const executeCancelDocumentTrainingTask = async (
         tx
       })
     : null;
-  if (
-    cancelParse &&
-    !allowS3Ttl &&
-    getDeletableParseRawTextS3Key({
-      key: parseAdmission?.training?.parse?.rawTextS3Key,
-      fileId: parseAdmission?.fileId,
-      datasetId: String(datasetId)
-    })
-  ) {
-    // 事务外预读后若并发写入了可删除的 rawTextS3Key，在落库前终止，避免未声明 S3TtlRepoToken 进入回调。
-    throw new ApiHttpError(409, 'Training task changed, please retry');
-  }
-  if (!cancelParse && !allowS3Ttl && hasDeletableCancelIndexS3Ttl(cancelIndex)) {
-    // 预读快照未需删图但事务内出现可删 dataset imageId 时，在落库前干净回滚并补声明 S3TtlRepoToken 重跑。
-    throw new TxRepoDeclarationMismatchError();
-  }
 
   const updated = await datasetCollectionRepo.cancelTrainingTask({
     teamId: String(teamId),
@@ -496,48 +422,20 @@ export const cancelDocumentTrainingTask = async (
   tx?: DbSession
 ): Promise<boolean> => {
   if (tx) {
-    return executeCancelDocumentTrainingTask({ scope, taskId, allowS3Ttl: true }, tx);
+    return executeCancelDocumentTrainingTask({ scope, taskId }, tx);
   }
-  const { teamId, datasetId, collectionId } = scope;
+  const { collectionId } = scope;
   const cancelParse = taskId.toLowerCase() === collectionId.toLowerCase();
-  const hasCancelS3Ttl = await (async () => {
-    if (cancelParse) {
-      const parseAdmission = await injectRepo(DatasetCollectionRepoToken).findTrainingAdmissionById(
-        {
-          id: String(collectionId),
-          teamId: String(teamId),
-          datasetId: String(datasetId)
-        }
-      );
-      return Boolean(
-        getDeletableParseRawTextS3Key({
-          key: parseAdmission?.training?.parse?.rawTextS3Key,
-          fileId: parseAdmission?.fileId,
-          datasetId: String(datasetId)
-        })
-      );
+  return runInTransaction(
+    (activeTx) => executeCancelDocumentTrainingTask({ scope, taskId }, activeTx),
+    {
+      repos: [
+        DatasetCollectionRepoToken,
+        DatasetDataRepoToken,
+        DatasetQaTrainingRepoToken,
+        ...(cancelParse ? [] : [VectorTaskRepoToken]),
+        S3TtlRepoToken
+      ]
     }
-
-    const cancelIndex = await injectRepo(DatasetDataRepoToken).findTrainingTaskById({
-      id: String(taskId),
-      scope: {
-        teamId: String(teamId),
-        datasetId: String(datasetId),
-        collectionId: String(collectionId)
-      }
-    });
-    return hasDeletableCancelIndexS3Ttl(cancelIndex);
-  })();
-  return runInTransactionWithRepoExpansion({
-    baseRepos: [
-      DatasetCollectionRepoToken,
-      DatasetDataRepoToken,
-      DatasetQaTrainingRepoToken,
-      ...(cancelParse ? [] : [VectorTaskRepoToken])
-    ],
-    extraRepos: [S3TtlRepoToken],
-    initiallyExpanded: hasCancelS3Ttl,
-    run: ({ tx: activeTx, expanded }) =>
-      executeCancelDocumentTrainingTask({ scope, taskId, allowS3Ttl: expanded }, activeTx)
-  });
+  );
 };
