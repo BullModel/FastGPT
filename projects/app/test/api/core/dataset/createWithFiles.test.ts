@@ -28,6 +28,7 @@ import { S3PrivateBucket } from '@fastgpt/service/common/s3/buckets/private';
 import * as teamLimit from '@fastgpt/service/support/permission/teamLimit';
 import type { parseHeaderCertRet } from '@test/mocks/request';
 import { getFakeUsers } from '@test/datas/users';
+import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
 import { Call } from '@test/utils/request';
 
 /** 授予团队成员创建知识库的团队权限。 */
@@ -444,19 +445,7 @@ describe('createWithFiles S3-TTL hybrid mode boundary', () => {
     } = await getFakeUsers(1);
     await grantDatasetCreatePermission(owner);
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txCalls: Array<{ repos: unknown[]; callbackRan: boolean }> = [];
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      const entry = {
-        repos: [...((options?.repos as unknown[]) ?? [])],
-        callbackRan: false
-      };
-      txCalls.push(entry);
-      return origRunInTransaction((tx) => {
-        entry.callbackRan = true;
-        return fn(tx);
-      }, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     await withHybridOceanBaseMongoRuntime(async () => {
       const res = await Call<
@@ -494,22 +483,7 @@ describe('createWithFiles S3-TTL hybrid mode boundary', () => {
       expiredTime: new Date(Date.now() + 60_000)
     });
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txCalls: Array<{ repos: unknown[]; callbackRan: boolean; error?: unknown }> = [];
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      const entry: { repos: unknown[]; callbackRan: boolean; error?: unknown } = {
-        repos: [...((options?.repos as unknown[]) ?? [])],
-        callbackRan: false
-      };
-      txCalls.push(entry);
-      return origRunInTransaction((tx) => {
-        entry.callbackRan = true;
-        return fn(tx);
-      }, options).catch((err) => {
-        entry.error = err;
-        throw err;
-      });
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     await withHybridOceanBaseMongoRuntime(async () => {
       const copySpy = sharedObUrl

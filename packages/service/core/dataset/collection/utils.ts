@@ -1,8 +1,12 @@
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
 import { isProVersion } from '../../../common/system/constants';
 import { getLogger, LogCategories } from '../../../common/logger';
-import type { DbSession, DialectAwareRepoToken } from '@fastgpt/dal/db/types';
+import type { DbSession } from '@fastgpt/dal/db/types';
 import { runInTransaction } from '@fastgpt/dal/db/transaction';
+import {
+  runInTransactionWithRepoExpansion,
+  TxRepoDeclarationMismatchError
+} from '../../../common/db/runInTransactionWithRepoExpansion';
 import { injectRepo } from '@fastgpt/dal/db/container';
 import {
   DbTransactionConflictError,
@@ -601,8 +605,6 @@ export const syncCollection = async (
       return (await applyMatchedLandedContent(currentSnapshot)).result;
     }
 
-    /** 预读快照未需回收临时原文但事务内并发变成需回收时，回滚后补声明 S3TtlRepoToken 重跑。 */
-    class SyncRevertS3TtlDeclarationMismatchError extends Error {}
     const needsRevertParseS3Ttl = (doc: DatasetCollectionDTO) =>
       Boolean(
         doc.training?.parse &&
@@ -613,38 +615,21 @@ export const syncCollection = async (
           datasetId
         })
       );
-    let declareRevertS3Ttl = needsRevertParseS3Ttl(currentSnapshot);
-    let revertOutcome: { result: DatasetCollectionSyncResultEnum; needsWakeup: boolean } | null =
-      null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const revertRepos: DialectAwareRepoToken[] = [
-        DatasetCollectionRepoToken,
-        DatasetDataRepoToken,
-        DatasetQaTrainingRepoToken,
-        ...(declareRevertS3Ttl ? [S3TtlRepoToken] : [])
-      ];
-      try {
-        revertOutcome = await runInTransaction(
-          async (tx) => {
-            const latest = await readSyncTarget(tx);
-            if (!hasMatchedContent(latest)) return null;
-            // 事务内最新状态若会执行 scheduleParseRawTextDeletion 且未声明 S3TtlRepoToken，先回滚再补声明重跑。
-            if (!declareRevertS3Ttl && needsRevertParseS3Ttl(latest)) {
-              throw new SyncRevertS3TtlDeclarationMismatchError();
-            }
-            return applyMatchedLandedContent(latest, tx);
-          },
-          { repos: revertRepos, timeoutScope: 'commit' }
-        );
-        break;
-      } catch (error) {
-        if (error instanceof SyncRevertS3TtlDeclarationMismatchError && attempt === 0) {
-          declareRevertS3Ttl = true;
-          continue;
+    const revertOutcome = await runInTransactionWithRepoExpansion({
+      baseRepos: [DatasetCollectionRepoToken, DatasetDataRepoToken, DatasetQaTrainingRepoToken],
+      extraRepos: [S3TtlRepoToken],
+      initiallyExpanded: needsRevertParseS3Ttl(currentSnapshot),
+      timeoutScope: 'commit',
+      run: async ({ tx, expanded }) => {
+        const latest = await readSyncTarget(tx);
+        if (!hasMatchedContent(latest)) return null;
+        // 事务内最新状态若会执行 scheduleParseRawTextDeletion 且未声明 S3TtlRepoToken，先回滚再补声明重跑。
+        if (!expanded && needsRevertParseS3Ttl(latest)) {
+          throw new TxRepoDeclarationMismatchError();
         }
-        throw error;
+        return applyMatchedLandedContent(latest, tx);
       }
-    }
+    });
     if (revertOutcome) {
       if (revertOutcome.needsWakeup) {
         await enqueueDatasetTrainingBatch({ teamId, collectionIds: [collectionId] });

@@ -49,10 +49,8 @@ import { serviceEnv } from '@fastgpt/service/env';
 import { publishVectorChange } from '@fastgpt/service/core/dataset/vectorTask/service';
 import { assertDatasetDataWritable } from '@fastgpt/service/core/dataset/data/utils';
 import { persistChunkImageReferences } from '@fastgpt/service/core/dataset/data/inlineImages/entity';
-import {
-  getChunkImageReferences,
-  parseChunkImageKey
-} from '@fastgpt/service/core/dataset/data/inlineImages/utils';
+import { getChunkImageReferences } from '@fastgpt/service/core/dataset/data/inlineImages/utils';
+import { isDeletableDatasetImageKey } from '@fastgpt/service/core/dataset/image/utils';
 
 /** 删除只需要定位信息和派生资源，调用方无需构造页面展示字段。 */
 type DeleteDatasetDataProps = Pick<
@@ -69,14 +67,6 @@ export type CommitDatasetData = (
   write: (tx: DbSession) => Promise<void>,
   repos?: readonly DialectAwareRepoToken[]
 ) => Promise<void>;
-
-const isDeletableDatasetImageKey = (imageId: string | undefined, datasetId: string) =>
-  Boolean(
-    imageId &&
-    !parseChunkImageKey(imageId) &&
-    isS3ObjectKey(imageId, 'dataset') &&
-    isAuthorizedDatasetFileS3Key({ key: imageId, datasetId })
-  );
 
 /** 复用现有 tx 与自定义提交边界互斥；均未传入时自行开启事务。 */
 type DatasetDataWriteOptions =
@@ -977,12 +967,7 @@ export class DatasetDataOperation {
 
         // 主数据删除同事务内预约 S3 延迟删除，由清理任务异步回收；
         // 避免事务未提交前直接投递 S3 删除导致回滚后图片 404，且仅处理归属于当前 dataset 的 key。
-        if (
-          data.imageId &&
-          !parseChunkImageKey(data.imageId) &&
-          isS3ObjectKey(data.imageId, 'dataset') &&
-          isAuthorizedDatasetFileS3Key({ key: data.imageId, datasetId: data.datasetId })
-        ) {
+        if (data.imageId && isDeletableDatasetImageKey(data.imageId, data.datasetId)) {
           await scheduleS3Deletion({
             key: data.imageId,
             bucketName: 'private',

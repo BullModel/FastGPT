@@ -7,8 +7,10 @@ import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { type ApiRequestProps } from '@fastgpt/next/type';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
-import { runInTransaction } from '@fastgpt/dal/db/transaction';
-import type { DialectAwareRepoToken } from '@fastgpt/dal/db/types';
+import {
+  runInTransactionWithRepoExpansion,
+  TxRepoDeclarationMismatchError
+} from '@fastgpt/service/common/db/runInTransactionWithRepoExpansion';
 import { AppErrEnum } from '@fastgpt/global/common/error/code/app';
 import { addAuditLog, getI18nAppType } from '@fastgpt/service/support/user/audit/util';
 import { buildAppAuditResource } from '@fastgpt/global/support/user/audit/type';
@@ -24,9 +26,6 @@ import {
   type UpdateAppQueryType
 } from '@fastgpt/global/openapi/core/app/common/api';
 import { moveApp } from '@/service/core/app/move';
-
-/** 鉴权快照与事务内真实旧头像不一致且需要访问 S3 TTL 时，干净回滚并由外层补声明重跑。 */
-class AvatarTtlDeclarationMismatchError extends Error {}
 
 /**
  * 更新应用接口
@@ -78,67 +77,51 @@ async function handler(req: ApiRequestProps<UpdateAppBodyType, UpdateAppQueryTyp
 
   // 持久化与 TTL 共用同一更新判断：avatar 为 null / 空串 / undefined 时均保留原头像，不修改引用也不触发回收。
   const nextAvatar = avatar || undefined;
-  let declareS3Ttl = S3AvatarSource.needsManagedAvatarRefresh(nextAvatar, app.avatar);
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const repos: DialectAwareRepoToken[] = [
-      AppRepoToken,
-      ...(declareS3Ttl ? [S3TtlRepoToken] : [])
-    ];
-
-    try {
-      await runInTransaction(
-        async (tx) => {
-          const appRepo = injectRepo(AppRepoToken);
-          const previousApp = await appRepo.updateMetadataAndReturnPreviousAvatar({
-            id: appId,
-            data: {
-              ...(name && { name }),
-              ...(type && { type }),
-              ...(nextAvatar && { avatar: nextAvatar }),
-              ...(intro !== undefined && { intro }),
-              updateTime: new Date()
-            },
-            tx
-          });
-
-          if (!previousApp) {
-            return Promise.reject(AppErrEnum.unExist);
-          }
-
-          // 并发保存可能在鉴权后替换成托管头像；未预声明 S3TtlRepoToken 时先回滚，再由外层补声明重试。
-          const needsAvatarRefresh = S3AvatarSource.needsManagedAvatarRefresh(
-            nextAvatar,
-            previousApp.previousAvatar
-          );
-          if (!declareS3Ttl && needsAvatarRefresh) {
-            throw new AvatarTtlDeclarationMismatchError();
-          }
-
-          if (app.type === AppTypeEnum.mcpToolSet && nextAvatar) {
-            await appRepo.updateAvatarByParent({
-              teamId: String(app.teamId),
-              parentId: appId,
-              avatar: nextAvatar,
-              tx
-            });
-          }
-
-          if (needsAvatarRefresh) {
-            await getS3AvatarSource().refreshAvatar(nextAvatar, previousApp.previousAvatar, tx);
-          }
+  await runInTransactionWithRepoExpansion({
+    baseRepos: [AppRepoToken],
+    extraRepos: [S3TtlRepoToken],
+    initiallyExpanded: S3AvatarSource.needsManagedAvatarRefresh(nextAvatar, app.avatar),
+    run: async ({ tx, expanded }) => {
+      const appRepo = injectRepo(AppRepoToken);
+      const previousApp = await appRepo.updateMetadataAndReturnPreviousAvatar({
+        id: appId,
+        data: {
+          ...(name && { name }),
+          ...(type && { type }),
+          ...(nextAvatar && { avatar: nextAvatar }),
+          ...(intro !== undefined && { intro }),
+          updateTime: new Date()
         },
-        { repos }
-      );
-      break;
-    } catch (error) {
-      if (error instanceof AvatarTtlDeclarationMismatchError && attempt === 0) {
-        declareS3Ttl = true;
-        continue;
+        tx
+      });
+
+      if (!previousApp) {
+        return Promise.reject(AppErrEnum.unExist);
       }
-      throw error;
+
+      // 并发保存可能在鉴权后替换成托管头像；未预声明 S3TtlRepoToken 时先回滚，再由外层补声明重试。
+      const needsAvatarRefresh = S3AvatarSource.needsManagedAvatarRefresh(
+        nextAvatar,
+        previousApp.previousAvatar
+      );
+      if (!expanded && needsAvatarRefresh) {
+        throw new TxRepoDeclarationMismatchError();
+      }
+
+      if (app.type === AppTypeEnum.mcpToolSet && nextAvatar) {
+        await appRepo.updateAvatarByParent({
+          teamId: String(app.teamId),
+          parentId: appId,
+          avatar: nextAvatar,
+          tx
+        });
+      }
+
+      if (needsAvatarRefresh) {
+        await getS3AvatarSource().refreshAvatar(nextAvatar, previousApp.previousAvatar, tx);
+      }
     }
-  }
+  });
 
   updateParentFoldersUpdateTime({
     parentId: app.parentId

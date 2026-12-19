@@ -10,7 +10,6 @@ import { DatasetSynonymRepoToken } from '@fastgpt/dal/db/repos/datasetSynonym/re
 import { DatasetSynonymMappingRepoToken } from '@fastgpt/dal/db/repos/datasetSynonymMapping/repo';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
-import * as dalTransaction from '@fastgpt/dal/db/transaction';
 import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { hashStr } from '@fastgpt/global/common/string/tools';
@@ -26,7 +25,8 @@ import {
   ChunkTriggerConfigTypeEnum,
   DataChunkSplitModeEnum,
   DatasetCollectionDataProcessModeEnum,
-  DatasetCollectionTypeEnum
+  DatasetCollectionTypeEnum,
+  TrainingModeEnum
 } from '@fastgpt/global/core/dataset/constants';
 import { DatasetDataIndexStageEnum } from '@fastgpt/global/core/dataset/data/constants';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
@@ -40,20 +40,23 @@ import {
   cleanupDeletedCollections,
   createCollectionAndInsertData,
   createCollections,
-  markCollectionsForDeletion
+  markCollectionsForDeletion,
+  resolveCreateCollectionAndInsertTxRepos
 } from '@fastgpt/service/core/dataset/collection/controller';
 import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
 import { syncCollection } from '@fastgpt/service/core/dataset/collection/utils';
 import * as synonymService from '@fastgpt/service/core/dataset/synonym/service';
 import {
   appendDatasetIndexTraining,
-  createPendingDatasetData
+  createPendingDatasetData,
+  resolveAppendDatasetIndexTrainingTxRepos
 } from '@fastgpt/service/core/dataset/training/orchestration';
 import { serviceEnv } from '@fastgpt/service/env';
 import { getFakeUsers } from '@test/datas/users';
 import { getModelTestDefaults } from '@test/modelCache';
 import { insertAppDoc } from '@test/utils/appFixture';
 import { countChatItemDocs } from '@test/utils/chatItemFixture';
+import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
 import { countDatasetDataDocs, insertDatasetDataDocs } from '@test/utils/datasetDataFixture';
 
 const s3TtlDdls = coreOceanBaseDdls.filter((ddl) => ddl.includes('s3_ttls'));
@@ -151,16 +154,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
       expiredTime: new Date(Date.now() + 60_000)
     });
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txOptions: Array<Record<string, unknown>> = [];
-    const callbackStarted = vi.fn();
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      txOptions.push((options ?? {}) as Record<string, unknown>);
-      return origRunInTransaction((tx) => {
-        callbackStarted();
-        return fn(tx);
-      }, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     await withHybridOceanBaseMongoRuntime(async () => {
       // 1. 纯 Mongo 目录在混合模式下声明不含 S3TtlRepoToken 的显式 repos 并成功落库。
@@ -176,14 +170,13 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
         ]
       });
       expect(folder.name).toBe('hybrid-folder');
-      expect(txOptions[0]).not.toHaveProperty('dialect');
-      expect(txOptions[0]?.repos).toEqual(
+      expect(txCalls[0]?.options).not.toHaveProperty('dialect');
+      expect(txCalls[0]?.repos).toEqual(
         expect.arrayContaining([DatasetCollectionRepoToken, DatasetRepoToken])
       );
-      expect(txOptions[0]?.repos).not.toContain(S3TtlRepoToken);
+      expect(txCalls[0]?.repos).not.toContain(S3TtlRepoToken);
 
       // 2. 携带自有 S3 文件的集合声明 S3TtlRepoToken，在混合模式下进入回调前即 fail-closed 拒绝，零 Mongo 写入。
-      callbackStarted.mockClear();
       await expect(
         createCollections({
           collections: [
@@ -198,9 +191,9 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
           ]
         })
       ).rejects.toThrow(DbConfigurationError);
-      expect(callbackStarted).not.toHaveBeenCalled();
-      expect(txOptions[1]).not.toHaveProperty('dialect');
-      expect(txOptions[1]?.repos).toContain(S3TtlRepoToken);
+      expect(txCalls[1]?.callbackRan).toBe(false);
+      expect(txCalls[1]?.options).not.toHaveProperty('dialect');
+      expect(txCalls[1]?.repos).toContain(S3TtlRepoToken);
       expect(
         await connectionMongo.connection.collection('dataset_collections').countDocuments({
           datasetId: new Types.ObjectId(datasetId),
@@ -242,16 +235,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
       expiredTime: new Date(Date.now() + 60_000)
     });
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txOptions: Array<Record<string, unknown>> = [];
-    const callbackStarted = vi.fn();
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      txOptions.push((options ?? {}) as Record<string, unknown>);
-      return origRunInTransaction((tx) => {
-        callbackStarted();
-        return fn(tx);
-      }, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     const baseCollectionParams = {
       teamId,
@@ -279,7 +263,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
         }
       });
       expect(linkResult.collectionId).toBeTruthy();
-      expect(txOptions.at(-1)?.repos).not.toContain(S3TtlRepoToken);
+      expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
 
       // 2. 纯文本 virtual 集合：不声明 S3TtlRepoToken，混合模式成功。
       const textResult = await createCollectionAndInsertData({
@@ -292,10 +276,10 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
         }
       });
       expect(textResult.results.insertLen).toBe(1);
-      expect(txOptions.at(-1)?.repos).not.toContain(S3TtlRepoToken);
+      expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
 
       // 3. 携带 S3 fileId 的集合：声明 S3TtlRepoToken，混合模式进回调前失败，零写入。
-      callbackStarted.mockClear();
+      const fileFailStart = txCalls.length;
       await expect(
         createCollectionAndInsertData({
           dataset,
@@ -307,11 +291,12 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
           }
         })
       ).rejects.toThrow(DbConfigurationError);
-      expect(callbackStarted).not.toHaveBeenCalled();
-      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(txCalls.slice(fileFailStart)).toHaveLength(1);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
+      expect(txCalls.at(-1)?.repos).toContain(S3TtlRepoToken);
 
       // 4. 携带分块内嵌 S3 图片的集合：声明 S3TtlRepoToken，混合模式进回调前失败，零写入。
-      callbackStarted.mockClear();
+      const chunkImgFailStart = txCalls.length;
       await expect(
         createCollectionAndInsertData({
           dataset,
@@ -324,8 +309,9 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
           }
         })
       ).rejects.toThrow(DbConfigurationError);
-      expect(callbackStarted).not.toHaveBeenCalled();
-      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(txCalls.slice(chunkImgFailStart)).toHaveLength(1);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
+      expect(txCalls.at(-1)?.repos).toContain(S3TtlRepoToken);
       expect(
         await connectionMongo.connection.collection('dataset_collections').countDocuments({
           datasetId: new Types.ObjectId(datasetId),
@@ -387,16 +373,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
       expiredTime: new Date(Date.now() + 60_000)
     });
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txOptions: Array<Record<string, unknown>> = [];
-    const callbackStarted = vi.fn();
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      txOptions.push((options ?? {}) as Record<string, unknown>);
-      return origRunInTransaction((tx) => {
-        callbackStarted();
-        return fn(tx);
-      }, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     await withHybridOceanBaseMongoRuntime(async () => {
       const textIds = await createPendingDatasetData({
@@ -405,9 +382,8 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
         indexStatus: DatasetDataIndexStageEnum.index
       });
       expect(textIds).toHaveLength(1);
-      expect(txOptions[0]?.repos).toEqual([DatasetDataRepoToken]);
+      expect(txCalls[0]?.repos).toEqual([DatasetDataRepoToken]);
 
-      callbackStarted.mockClear();
       await expect(
         createPendingDatasetData({
           scope,
@@ -415,8 +391,8 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
           indexStatus: DatasetDataIndexStageEnum.imageParse
         })
       ).rejects.toThrow(DbConfigurationError);
-      expect(callbackStarted).not.toHaveBeenCalled();
-      expect(txOptions[1]?.repos).toEqual([DatasetDataRepoToken, S3TtlRepoToken]);
+      expect(txCalls[1]?.callbackRan).toBe(false);
+      expect(txCalls[1]?.repos).toEqual([DatasetDataRepoToken, S3TtlRepoToken]);
       expect(await countDatasetDataDocs({ collectionId })).toBe(1);
     });
 
@@ -463,24 +439,16 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
       }
     ]);
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txOptions: Array<Record<string, unknown>> = [];
-    const callbackStarted = vi.fn();
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      txOptions.push((options ?? {}) as Record<string, unknown>);
-      return origRunInTransaction((tx) => {
-        callbackStarted();
-        return fn(tx);
-      }, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     await withHybridOceanBaseMongoRuntime(async () => {
-      callbackStarted.mockClear();
+      const markStart = txCalls.length;
       await expect(
         markCollectionsForDeletion({ teamId, datasetId, collectionIds: [collectionId] })
       ).rejects.toThrow(DbConfigurationError);
-      expect(callbackStarted).not.toHaveBeenCalled();
-      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(txCalls.slice(markStart)).toHaveLength(1);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
+      expect(txCalls.at(-1)?.repos).toContain(S3TtlRepoToken);
       expect(
         await injectRepo(DatasetCollectionRepoToken).findById({ id: collectionId })
       ).not.toBeNull();
@@ -490,12 +458,13 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
     expect(await injectRepo(DatasetCollectionRepoToken).findById({ id: collectionId })).toBeNull();
 
     await withHybridOceanBaseMongoRuntime(async () => {
-      callbackStarted.mockClear();
+      const cleanupStart = txCalls.length;
       await expect(cleanupDeletedCollections({ teamId, datasetId })).rejects.toThrow(
         DbConfigurationError
       );
-      expect(callbackStarted).not.toHaveBeenCalled();
-      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(txCalls.slice(cleanupStart)).toHaveLength(1);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
+      expect(txCalls.at(-1)?.repos).toContain(S3TtlRepoToken);
       expect(await countDatasetDataDocs({ collectionId })).toBe(1);
     });
 
@@ -527,12 +496,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
       expiredTime: new Date(Date.now() + 60_000)
     });
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txOptions: Array<Record<string, unknown>> = [];
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      txOptions.push((options ?? {}) as Record<string, unknown>);
-      return origRunInTransaction(fn, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     const baseChatArgs = {
       teamId,
@@ -588,9 +552,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
         await prepared.releaseGenerationLease?.();
       }
       expect(await countChatItemDocs({ chatId: textChatId })).toBe(2);
-      expect(txOptions.every((opts) => !(opts.repos as unknown[])?.includes(S3TtlRepoToken))).toBe(
-        true
-      );
+      expect(txCalls.every((call) => !call.repos.includes(S3TtlRepoToken))).toBe(true);
 
       const fileChatId = createEntityId();
       const fileDataId = createEntityId();
@@ -616,7 +578,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
         })
       ).rejects.toThrow(DbConfigurationError);
       expect(await countChatItemDocs({ chatId: fileChatId })).toBe(0);
-      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(txCalls.at(-1)?.repos).toContain(S3TtlRepoToken);
     });
 
     const mongoFileChatId = createEntityId();
@@ -693,8 +655,9 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
     const defaults = getModelTestDefaults();
     const prevEnabled = serviceEnv.DATASET_SYNONYM_ENABLED;
     const events: string[] = [];
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txRepos: unknown[][] = [];
+    const { calls: txCalls, original: origRunInTransaction } = spyOnRunInTransaction((phase) => {
+      events.push(`tx-${phase}`);
+    });
     const synonymSpy = vi
       .spyOn(synonymService, 'getDatasetSynonymTransformContext')
       .mockImplementation(async () => {
@@ -705,16 +668,6 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
           isCurrent: async () => true
         };
       });
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      events.push('tx-start');
-      txRepos.push([...((options?.repos as unknown[]) ?? [])]);
-      return origRunInTransaction(async (tx) => {
-        events.push('tx-body-start');
-        const res = await fn(tx);
-        events.push('tx-body-end');
-        return res;
-      }, options);
-    });
 
     Object.assign(serviceEnv, { DATASET_SYNONYM_ENABLED: true });
     try {
@@ -730,18 +683,18 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
       expect(appendRes.insertLen).toBe(1);
       expect(synonymSpy).toHaveBeenCalledTimes(1);
       expect(events).toEqual(['synonym-read', 'tx-start', 'tx-body-start', 'tx-body-end']);
-      expect(txRepos[0]).toEqual(
+      expect(txCalls[0]?.repos).toEqual(
         expect.arrayContaining([DatasetCollectionRepoToken, DatasetDataRepoToken])
       );
-      expect(txRepos[0]).not.toContain(DatasetSynonymRepoToken);
-      expect(txRepos[0]).not.toContain(DatasetSynonymMappingRepoToken);
+      expect(txCalls[0]?.repos).not.toContain(DatasetSynonymRepoToken);
+      expect(txCalls[0]?.repos).not.toContain(DatasetSynonymMappingRepoToken);
       const savedAppendDoc = await connectionMongo.connection
         .collection('dataset_datas')
         .findOne({ _id: new Types.ObjectId(appendRes.dataIds[0]) });
       expect(savedAppendDoc?.synonymVersion).toBe(7);
 
       events.length = 0;
-      txRepos.length = 0;
+      txCalls.length = 0;
       synonymSpy.mockClear();
 
       const createRes = await createCollectionAndInsertData({
@@ -771,11 +724,11 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
         'tx-body-start',
         'tx-body-end'
       ]);
-      expect(txRepos.at(-1)).toEqual(
+      expect(txCalls.at(-1)?.repos).toEqual(
         expect.arrayContaining([DatasetCollectionRepoToken, DatasetDataRepoToken])
       );
-      expect(txRepos.at(-1)).not.toContain(DatasetSynonymRepoToken);
-      expect(txRepos.at(-1)).not.toContain(DatasetSynonymMappingRepoToken);
+      expect(txCalls.at(-1)?.repos).not.toContain(DatasetSynonymRepoToken);
+      expect(txCalls.at(-1)?.repos).not.toContain(DatasetSynonymMappingRepoToken);
       const savedCreatedDoc = await connectionMongo.connection
         .collection('dataset_datas')
         .findOne({ collectionId: new Types.ObjectId(createRes.collectionId) });
@@ -798,7 +751,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
             },
             tx
           ),
-        { repos: [DatasetCollectionRepoToken, DatasetDataRepoToken] }
+        { repos: resolveAppendDatasetIndexTrainingTxRepos({ hasWork: true, hasS3Ttl: false }) }
       );
       expect(externalTxRes.insertLen).toBe(1);
       expect(synonymSpy).not.toHaveBeenCalled();
@@ -823,7 +776,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
             },
             tx
           ),
-        { repos: [DatasetCollectionRepoToken, DatasetDataRepoToken] }
+        { repos: resolveAppendDatasetIndexTrainingTxRepos({ hasWork: true, hasS3Ttl: false }) }
       );
       expect(externalTxPreloadAppend.insertLen).toBe(1);
       expect(synonymSpy).toHaveBeenCalledTimes(1);
@@ -855,7 +808,12 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
             },
             tx
           }),
-        { repos: [DatasetCollectionRepoToken, DatasetDataRepoToken] }
+        {
+          repos: resolveCreateCollectionAndInsertTxRepos({
+            datasetId,
+            trainingMode: TrainingModeEnum.chunk
+          })
+        }
       );
       expect(externalTxPreloadCreate.results.insertLen).toBe(1);
       expect(synonymSpy).toHaveBeenCalledTimes(1);
@@ -897,19 +855,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
     });
     const collectionId = String(collection._id);
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txCalls: Array<{ repos: unknown[]; callbackRan: boolean }> = [];
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      const entry = {
-        repos: [...((options?.repos as unknown[]) ?? [])],
-        callbackRan: false
-      };
-      txCalls.push(entry);
-      return origRunInTransaction((tx) => {
-        entry.callbackRan = true;
-        return fn(tx);
-      }, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     const origInjectRepo = dalContainer.injectRepo;
     const cancelTrainingTaskSpy = vi.fn();

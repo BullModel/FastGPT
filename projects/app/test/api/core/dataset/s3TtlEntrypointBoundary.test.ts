@@ -20,7 +20,6 @@ import { coreOceanBaseDdls } from '@fastgpt/dal/db/repos/registry';
 import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
-import * as dalTransaction from '@fastgpt/dal/db/transaction';
 import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
@@ -45,6 +44,7 @@ import * as inlineImageEntity from '@fastgpt/service/core/dataset/data/inlineIma
 import * as collectionPermissionEnable from '@fastgpt/service/support/permission/collection/enable';
 import { getFakeUsers } from '@test/datas/users';
 import { countAppDocs, findAppById, insertAppDoc, updateOneAppDoc } from '@test/utils/appFixture';
+import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
 import { findDatasetDataDocById, insertDatasetDataDocs } from '@test/utils/datasetDataFixture';
 import { Call } from '@test/utils/request';
 import { insertResourcePermissionDoc } from '@test/utils/resourcePermissionFixture';
@@ -130,19 +130,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
       permission: TeamDatasetCreatePermissionVal
     });
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txCalls: Array<{ repos: unknown[]; callbackRan: boolean }> = [];
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      const entry = {
-        repos: [...((options?.repos as unknown[]) ?? [])],
-        callbackRan: false
-      };
-      txCalls.push(entry);
-      return origRunInTransaction((tx) => {
-        entry.callbackRan = true;
-        return fn(tx);
-      }, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     const managedAvatarKey = `avatar/${owner.teamId}/ds-icon.png`;
     const managedAvatarUrl = `/api/system/img/${managedAvatarKey}`;
@@ -263,19 +251,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
       permission: TeamAppCreatePermissionVal
     });
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txCalls: Array<{ repos: unknown[]; callbackRan: boolean }> = [];
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      const entry = {
-        repos: [...((options?.repos as unknown[]) ?? [])],
-        callbackRan: false
-      };
-      txCalls.push(entry);
-      return origRunInTransaction((tx) => {
-        entry.callbackRan = true;
-        return fn(tx);
-      }, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     const managedAvatarKey = `avatar/${owner.teamId}/app-icon.png`;
     const managedAvatarUrl = `/api/system/img/${managedAvatarKey}`;
@@ -376,19 +352,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
       avatar: avatarA
     });
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txCalls: Array<{ repos: unknown[]; callbackRan: boolean }> = [];
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      const entry = {
-        repos: [...((options?.repos as unknown[]) ?? [])],
-        callbackRan: false
-      };
-      txCalls.push(entry);
-      return origRunInTransaction((tx) => {
-        entry.callbackRan = true;
-        return fn(tx);
-      }, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     const baseAvatarSource = getS3AvatarSource();
     const avatarSourceMock = vi.mocked(getS3AvatarSource);
@@ -526,16 +490,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
     ]);
     const taskId = String(failedData._id);
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txOptions: Array<Record<string, unknown>> = [];
-    const callbackStarted = vi.fn();
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      txOptions.push((options ?? {}) as Record<string, unknown>);
-      return origRunInTransaction((tx) => {
-        callbackStarted();
-        return fn(tx);
-      }, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     await withHybridOceanBaseMongoRuntime(async () => {
       await retryDocumentTrainingWork({
@@ -543,7 +498,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
         taskId,
         edit: { q: 'updated plain text' }
       });
-      expect(txOptions.at(-1)?.repos).not.toContain(S3TtlRepoToken);
+      expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
       expect((await findDatasetDataDocById(taskId))?.q).toBe('updated plain text');
 
       const [failedImageData] = await insertDatasetDataDocs([
@@ -562,7 +517,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
       ]);
       const failedImageTaskId = String(failedImageData._id);
 
-      callbackStarted.mockClear();
+      const imageEditStart = txCalls.length;
       await expect(
         retryDocumentTrainingWork({
           scope: { teamId, datasetId, collectionId: colIdNoRaw },
@@ -571,8 +526,9 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
           imageUploadKeys: [chunkImageKey]
         })
       ).rejects.toThrow(DbConfigurationError);
-      expect(callbackStarted).not.toHaveBeenCalled();
-      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(txCalls.slice(imageEditStart)).toHaveLength(1);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
+      expect(txCalls.at(-1)?.repos).toContain(S3TtlRepoToken);
       expect((await findDatasetDataDocById(failedImageTaskId))?.q).toBe('needs image edit');
 
       // 即使完整传入纯文本 { q, a }，只要既有 imageId 或 indexes 仍包含 chunk image，也必须声明 S3TtlRepoToken。
@@ -626,7 +582,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
           }
         ]);
 
-      callbackStarted.mockClear();
+      const existingImgIdStart = txCalls.length;
       await expect(
         retryDocumentTrainingWork({
           scope: { teamId, datasetId, collectionId: colIdNoRaw },
@@ -634,10 +590,11 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
           edit: { q: 'plain q', a: 'plain a' }
         })
       ).rejects.toThrow(DbConfigurationError);
-      expect(callbackStarted).not.toHaveBeenCalled();
-      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(txCalls.slice(existingImgIdStart)).toHaveLength(1);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
+      expect(txCalls.at(-1)?.repos).toContain(S3TtlRepoToken);
 
-      callbackStarted.mockClear();
+      const existingIndexImgStart = txCalls.length;
       await expect(
         retryDocumentTrainingWork({
           scope: { teamId, datasetId, collectionId: colIdNoRaw },
@@ -645,8 +602,9 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
           edit: { q: 'plain q', a: 'plain a' }
         })
       ).rejects.toThrow(DbConfigurationError);
-      expect(callbackStarted).not.toHaveBeenCalled();
-      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(txCalls.slice(existingIndexImgStart)).toHaveLength(1);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
+      expect(txCalls.at(-1)?.repos).toContain(S3TtlRepoToken);
 
       // 纯文本完整覆盖旧 q/a 图片引用（且无其他 imageId/indexes 图片）时不触达 S3TtlRepoToken。
       await retryDocumentTrainingWork({
@@ -654,7 +612,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
         taskId: String(overwrittenImgData._id),
         edit: { q: 'replaced plain q', a: 'replaced plain a' }
       });
-      expect(txOptions.at(-1)?.repos).not.toContain(S3TtlRepoToken);
+      expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
       expect((await findDatasetDataDocById(String(overwrittenImgData._id)))?.q).toBe(
         'replaced plain q'
       );
@@ -664,17 +622,18 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
         taskId: colIdNoRaw
       });
       expect(noRawCancelled).toBe(true);
-      expect(txOptions.at(-1)?.repos).not.toContain(S3TtlRepoToken);
+      expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
 
-      callbackStarted.mockClear();
+      const cancelWithRawStart = txCalls.length;
       await expect(
         cancelDocumentTrainingTask({
           scope: { teamId, datasetId, collectionId: colIdWithRaw },
           taskId: colIdWithRaw
         })
       ).rejects.toThrow(DbConfigurationError);
-      expect(callbackStarted).not.toHaveBeenCalled();
-      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(txCalls.slice(cancelWithRawStart)).toHaveLength(1);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
+      expect(txCalls.at(-1)?.repos).toContain(S3TtlRepoToken);
 
       // 并发窗口下若 cancelParse 预读无 rawTextS3Key 但事务内出现可删除 key，应在 cancelTrainingTask 前以 409 中止。
       const origInjectRepo = dalContainer.injectRepo;
@@ -817,16 +776,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
       }
     );
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txOptions: Array<Record<string, unknown>> = [];
-    const callbackStarted = vi.fn();
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      txOptions.push((options ?? {}) as Record<string, unknown>);
-      return origRunInTransaction((tx) => {
-        callbackStarted();
-        return fn(tx);
-      }, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     const baseDataItem = {
       id: dataId,
@@ -859,12 +809,12 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
         model: embeddingModel
       });
       expect(plainIndexRes.index.text).toBe('plain custom index');
-      expect(txOptions.at(-1)?.repos).not.toContain(S3TtlRepoToken);
+      expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
       const afterPlainDoc = await findDatasetDataDocById(dataId);
       expect(afterPlainDoc?.indexes.some((item) => item.text === 'plain custom index')).toBe(true);
 
       // 2. 含 chunk image 的自定义索引必须声明 S3TtlRepoToken 并在混合模式回调前 fail-closed 拒绝。
-      callbackStarted.mockClear();
+      const customImgStart = txCalls.length;
       await expect(
         createDatasetDataIndex({
           data: {
@@ -877,8 +827,9 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
           model: embeddingModel
         })
       ).rejects.toThrow(DbConfigurationError);
-      expect(callbackStarted).not.toHaveBeenCalled();
-      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(txCalls.slice(customImgStart)).toHaveLength(1);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
+      expect(txCalls.at(-1)?.repos).toContain(S3TtlRepoToken);
 
       // 3. updateSystemIndexes 合并窗口内并发前插了含 chunk image 的自定义索引时，必须在落库前抛出可重试冲突而非回调内 S3Ttl 失配。
       const origInjectRepo = dalContainer.injectRepo;
@@ -931,7 +882,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
           model: embeddingModel
         })
       ).rejects.toThrow('数据已变化，请重试索引更新');
-      expect(txOptions.at(-1)?.repos).not.toContain(S3TtlRepoToken);
+      expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
       expect(updateSysSpy).not.toHaveBeenCalled();
       expect(persistSpy).not.toHaveBeenCalled();
       expect((await findDatasetDataDocById(dataId))?.q).toBe('plain initial q');
@@ -1023,19 +974,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
       }
     ]);
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txCalls: Array<{ repos: unknown[]; callbackRan: boolean }> = [];
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      const entry = {
-        repos: [...((options?.repos as unknown[]) ?? [])],
-        callbackRan: false
-      };
-      txCalls.push(entry);
-      return origRunInTransaction((tx) => {
-        entry.callbackRan = true;
-        return fn(tx);
-      }, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     const origInjectRepo = dalContainer.injectRepo;
     const persistSpy = vi.spyOn(inlineImageEntity, 'persistChunkImageReferences');
@@ -1154,19 +1093,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
     });
     const datasetId = String(dataset._id);
 
-    const origRunInTransaction = dalTransaction.runInTransaction;
-    const txCalls: Array<{ repos: unknown[]; callbackRan: boolean }> = [];
-    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
-      const entry = {
-        repos: [...((options?.repos as unknown[]) ?? [])],
-        callbackRan: false
-      };
-      txCalls.push(entry);
-      return origRunInTransaction((tx) => {
-        entry.callbackRan = true;
-        return fn(tx);
-      }, options);
-    });
+    const { calls: txCalls } = spyOnRunInTransaction();
 
     const enableSpy = vi
       .spyOn(collectionPermissionEnable, 'enableDatasetCollectionPermissions')
