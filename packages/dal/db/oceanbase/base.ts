@@ -326,6 +326,15 @@ export const parseOceanBaseJsonColumn = (raw: unknown): unknown => {
   return raw;
 };
 
+/** 将 OceanBase `TINYINT(1)` 列值映射为布尔值（保留 `null`、`undefined` 与非 `0`/`1` 脏值交由出口 Zod 校验拦截）。 */
+export const parseOceanBaseTinyIntBoolean = (
+  value: number | boolean | null | undefined
+): boolean | number | null | undefined => {
+  if (value === 0) return false;
+  if (value === 1) return true;
+  return value;
+};
+
 /** 解析当前上下文对应的 OceanBase Kysely 执行器（携带 `tx` 时优先走事务连接并忽略只读副本）。 */
 export const getOceanBaseExecutor = <TDatabase = Record<string, any>>({
   datasource = 'main',

@@ -20,6 +20,7 @@ import {
   OCEANBASE_LIKE_ESCAPE_CHAR,
   OceanBaseRepositoryBase,
   parseOceanBaseJsonColumn,
+  parseOceanBaseTinyIntBoolean,
   sqlBitmaskClear,
   sqlBitmaskHasAll,
   sqlBitmaskHasAny,
@@ -622,22 +623,24 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
         resolveConstraint: () => undefined
       })
       .catch((err) => err);
-    expect(clearedFromRaw).toBeInstanceOf(DbUniqueConflictError);
-    expect((clearedFromRaw as DbUniqueConflictError).table).toBe('ob_helper_items');
-    expect((clearedFromRaw as DbUniqueConflictError).constraint).toBeUndefined();
-    expect((clearedFromRaw as DbUniqueConflictError).cause).toBe(rawPrimaryDup);
-    expect(extractOceanBaseDuplicateKeyName(clearedFromRaw)).toBe('PRIMARY');
+    const clearedFromRawConflict = expectUniqueConflict(clearedFromRaw, {
+      table: 'ob_helper_items'
+    });
+    expect(clearedFromRawConflict.constraint).toBeUndefined();
+    expect(clearedFromRawConflict.cause).toBe(rawPrimaryDup);
+    expect(extractOceanBaseDuplicateKeyName(clearedFromRawConflict)).toBe('PRIMARY');
 
     const clearedFromWrapped = await repo
       .runWithUniqueConflict(() => Promise.reject(defaultAttributed), {
         resolveConstraint: () => undefined
       })
       .catch((err) => err);
-    expect(clearedFromWrapped).toBeInstanceOf(DbUniqueConflictError);
-    expect((clearedFromWrapped as DbUniqueConflictError).table).toBe('ob_helper_items');
-    expect((clearedFromWrapped as DbUniqueConflictError).constraint).toBeUndefined();
-    expect((clearedFromWrapped as DbUniqueConflictError).cause).toBe(defaultAttributed);
-    expect(extractOceanBaseDuplicateKeyName(clearedFromWrapped)).toBe('PRIMARY');
+    const clearedFromWrappedConflict = expectUniqueConflict(clearedFromWrapped, {
+      table: 'ob_helper_items'
+    });
+    expect(clearedFromWrappedConflict.constraint).toBeUndefined();
+    expect(clearedFromWrappedConflict.cause).toBe(defaultAttributed);
+    expect(extractOceanBaseDuplicateKeyName(clearedFromWrappedConflict)).toBe('PRIMARY');
 
     const mappedLogical = await repo
       .runWithUniqueConflict(() => Promise.reject(dupErr), {
@@ -645,12 +648,12 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
           keyName === 'fg_ob0_items_code' ? 'logicalCode' : undefined
       })
       .catch((err) => err);
-    expectUniqueConflict(mappedLogical, {
+    const mappedLogicalConflict = expectUniqueConflict(mappedLogical, {
       table: 'ob_helper_items',
       constraint: 'logicalCode'
     });
-    expect((mappedLogical as DbUniqueConflictError).cause).toBe(dupErr);
-    expect(extractOceanBaseDuplicateKeyName(mappedLogical)).toBe('fg_ob0_items_code');
+    expect(mappedLogicalConflict.cause).toBe(dupErr);
+    expect(extractOceanBaseDuplicateKeyName(mappedLogicalConflict)).toBe('fg_ob0_items_code');
 
     const mappedSameInstance = await repo
       .runWithUniqueConflict(() => Promise.reject(mappedLogical), {
@@ -757,6 +760,17 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
     expect(parseOceanBaseJsonColumn({ a: 1 })).toEqual({ a: 1 });
     expect(parseOceanBaseJsonColumn('not-json')).toBe('not-json');
     expect(parseOceanBaseJsonColumn(null)).toBeNull();
+
+    expect(parseOceanBaseTinyIntBoolean(0)).toBe(false);
+    expect(parseOceanBaseTinyIntBoolean(1)).toBe(true);
+    expect(parseOceanBaseTinyIntBoolean(false)).toBe(false);
+    expect(parseOceanBaseTinyIntBoolean(true)).toBe(true);
+    expect(parseOceanBaseTinyIntBoolean(null)).toBeNull();
+    expect(parseOceanBaseTinyIntBoolean(undefined)).toBeUndefined();
+    expect(parseOceanBaseTinyIntBoolean(2)).toBe(2);
+    expect(parseOceanBaseTinyIntBoolean(-1)).toBe(-1);
+    expect(parseOceanBaseTinyIntBoolean(Number.NaN)).toBeNaN();
+    expect(Reflect.apply(parseOceanBaseTinyIntBoolean, undefined, ['1'])).toBe('1');
 
     txManaged.dispose('committed');
   });
