@@ -1,4 +1,4 @@
-import { CompiledQuery, sql } from 'kysely';
+import { sql } from 'kysely';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Types, type Model } from 'mongoose';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
@@ -10,6 +10,7 @@ import {
   createHybridOceanBaseMongoTestHarness,
   createMockOceanBaseKysely,
   createMongoTestHarness,
+  explainCapturedOceanBaseQueries,
   getCurrentMongoServerTime,
   inspectMongoExplainResult,
   type ContractBackendContext
@@ -1767,88 +1768,75 @@ describe.each(backends)('S3TtlRepository contract ($name)', (backend) => {
       .execute();
     await sql`ANALYZE TABLE ${sql.table(S3TtlTableName)}`.execute(obDb);
 
-    const explainCapturedQueries = async (run: () => Promise<unknown>): Promise<string[]> => {
-      const executor = obDb.getExecutor();
-      const executeSpy = vi.spyOn(executor, 'executeQuery');
-      const captured: CompiledQuery[] = [];
-      try {
-        await run();
-        for (const call of executeSpy.mock.calls) {
-          if (call[0] !== undefined) {
-            captured.push(call[0]);
-          }
-        }
-      } finally {
-        executeSpy.mockRestore();
-      }
-      const plans: string[] = [];
-      for (const query of captured) {
-        const explainResult = await obDb.executeQuery<Record<string, unknown>>(
-          CompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
-        );
-        plans.push(JSON.stringify(explainResult.rows));
-      }
-      return plans;
-    };
-
     const cutoff = new Date(baseExpiredMs + 50_000);
-    const findExpiredPlans = await explainCapturedQueries(() =>
-      repo.findExpired({ before: cutoff, limit: 10 })
-    );
+    const findExpiredPlans = await explainCapturedOceanBaseQueries({
+      db: obDb,
+      run: () => repo.findExpired({ before: cutoff, limit: 10 })
+    });
     expect(findExpiredPlans).toHaveLength(1);
-    expect(findExpiredPlans[0]).toContain('fg_s3_ttls_expired_time_id');
-    expect(findExpiredPlans[0]).not.toContain('TABLE FULL SCAN');
+    expect(findExpiredPlans[0]?.plan).toContain('fg_s3_ttls_expired_time_id');
+    expect(findExpiredPlans[0]?.plan).not.toContain('TABLE FULL SCAN');
 
     const firstExpiredPage = await repo.findExpired({ before: cutoff, limit: 10 });
     expect(firstExpiredPage.nextCursor).toBeDefined();
-    const findExpiredPage2Plans = await explainCapturedQueries(() =>
-      repo.findExpired({ before: cutoff, cursor: firstExpiredPage.nextCursor, limit: 10 })
-    );
+    const findExpiredPage2Plans = await explainCapturedOceanBaseQueries({
+      db: obDb,
+      run: () =>
+        repo.findExpired({ before: cutoff, cursor: firstExpiredPage.nextCursor, limit: 10 })
+    });
     expect(findExpiredPage2Plans).toHaveLength(1);
-    expect(findExpiredPage2Plans[0]).toContain('fg_s3_ttls_expired_time_id');
-    expect(findExpiredPage2Plans[0]).not.toContain('TABLE FULL SCAN');
+    expect(findExpiredPage2Plans[0]?.plan).toContain('fg_s3_ttls_expired_time_id');
+    expect(findExpiredPage2Plans[0]?.plan).not.toContain('TABLE FULL SCAN');
 
-    const pendingPlans = await explainCapturedQueries(() =>
-      repo.findPendingKeys({
-        bucketName: 'fastgpt-private',
-        keys: ['explain/other-0025.bin']
-      })
-    );
+    const pendingPlans = await explainCapturedOceanBaseQueries({
+      db: obDb,
+      run: () =>
+        repo.findPendingKeys({
+          bucketName: 'fastgpt-private',
+          keys: ['explain/other-0025.bin']
+        })
+    });
     expect(pendingPlans).toHaveLength(1);
-    expect(pendingPlans[0]).toContain('fg_s3_ttls_bucket_key');
-    expect(pendingPlans[0]).not.toContain('TABLE FULL SCAN');
+    expect(pendingPlans[0]?.plan).toContain('fg_s3_ttls_bucket_key');
+    expect(pendingPlans[0]?.plan).not.toContain('TABLE FULL SCAN');
 
-    const singlePrefixPlans = await explainCapturedQueries(() =>
-      repo.findKeysByPrefix({
-        bucketName: 'fastgpt-private',
-        prefix: 'tool-spill/app/a1/chat1/',
-        limit: 5
-      })
-    );
+    const singlePrefixPlans = await explainCapturedOceanBaseQueries({
+      db: obDb,
+      run: () =>
+        repo.findKeysByPrefix({
+          bucketName: 'fastgpt-private',
+          prefix: 'tool-spill/app/a1/chat1/',
+          limit: 5
+        })
+    });
     expect(singlePrefixPlans).toHaveLength(1);
-    expect(singlePrefixPlans[0]).toContain('fg_s3_ttls_bucket_key');
-    expect(singlePrefixPlans[0]).not.toContain('TABLE FULL SCAN');
+    expect(singlePrefixPlans[0]?.plan).toContain('fg_s3_ttls_bucket_key');
+    expect(singlePrefixPlans[0]?.plan).not.toContain('TABLE FULL SCAN');
 
-    const multiPrefixPlans = await explainCapturedQueries(() =>
-      repo.findKeysByPrefix({
-        bucketName: 'fastgpt-private',
-        prefix: ['tool-spill/app/a1/chat1/', 'tool-spill/app/a1/chat2/'],
-        afterKey: 'tool-spill/app/a1/chat1/sp_0002.gz',
-        limit: 5
-      })
-    );
+    const multiPrefixPlans = await explainCapturedOceanBaseQueries({
+      db: obDb,
+      run: () =>
+        repo.findKeysByPrefix({
+          bucketName: 'fastgpt-private',
+          prefix: ['tool-spill/app/a1/chat1/', 'tool-spill/app/a1/chat2/'],
+          afterKey: 'tool-spill/app/a1/chat1/sp_0002.gz',
+          limit: 5
+        })
+    });
     expect(multiPrefixPlans).toHaveLength(1);
-    expect(multiPrefixPlans[0]).toContain('fg_s3_ttls_bucket_key');
-    expect(multiPrefixPlans[0]).not.toContain('TABLE FULL SCAN');
+    expect(multiPrefixPlans[0]?.plan).toContain('fg_s3_ttls_bucket_key');
+    expect(multiPrefixPlans[0]?.plan).not.toContain('TABLE FULL SCAN');
 
-    const deleteKeyPlans = await explainCapturedQueries(() =>
-      repo.deleteByKey({
-        bucketName: 'fastgpt-private',
-        minioKey: 'explain/other-0025.bin'
-      })
-    );
+    const deleteKeyPlans = await explainCapturedOceanBaseQueries({
+      db: obDb,
+      run: () =>
+        repo.deleteByKey({
+          bucketName: 'fastgpt-private',
+          minioKey: 'explain/other-0025.bin'
+        })
+    });
     expect(deleteKeyPlans.length).toBeGreaterThanOrEqual(1);
-    for (const plan of deleteKeyPlans) {
+    for (const { plan } of deleteKeyPlans) {
       expect(plan).toContain('fg_s3_ttls_bucket_key');
       expect(plan).not.toContain('TABLE FULL SCAN');
     }

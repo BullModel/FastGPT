@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import * as dalContainer from '@fastgpt/dal/db/container';
 import { injectRepo } from '@fastgpt/dal/db/container';
 import { DbConfigurationError } from '@fastgpt/dal/db/errors';
 import { coreOceanBaseDdls } from '@fastgpt/dal/db/repos/registry';

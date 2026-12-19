@@ -1,4 +1,4 @@
-import { CompiledQuery, sql } from 'kysely';
+import { sql } from 'kysely';
 import { Types, type Model } from 'mongoose';
 import { z } from 'zod';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -26,6 +26,7 @@ import {
   createContractBackends,
   createMockOceanBaseKysely,
   createMongoTestHarness,
+  explainCapturedOceanBaseQueries,
   isMongoIndexScanStage,
   type ContractBackendContext
 } from '@fastgpt/dal/testing';
@@ -1193,33 +1194,10 @@ describe('ModerationRecordRepository dual-engine live contract (MongoDB + option
           .execute();
         await sql`ANALYZE TABLE ${sql.table(ModerationRecordTableName)}`.execute(obDb);
 
-        const explainCapturedQueries = async (
-          run: () => Promise<unknown>
-        ): Promise<Array<{ sql: string; plan: string }>> => {
-          const executor = obDb.getExecutor();
-          const executeSpy = vi.spyOn(executor, 'executeQuery');
-          const captured: CompiledQuery[] = [];
-          try {
-            await run();
-            for (const call of executeSpy.mock.calls) {
-              if (call[0] !== undefined) {
-                captured.push(call[0]);
-              }
-            }
-          } finally {
-            executeSpy.mockRestore();
-          }
-          const results: Array<{ sql: string; plan: string }> = [];
-          for (const query of captured) {
-            const explainResult = await obDb.executeQuery<Record<string, unknown>>(
-              CompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
-            );
-            results.push({ sql: query.sql, plan: JSON.stringify(explainResult.rows) });
-          }
-          return results;
-        };
-
-        const byIdPlans = await explainCapturedQueries(() => repo.findById({ id: targetId }));
+        const byIdPlans = await explainCapturedOceanBaseQueries({
+          db: obDb,
+          run: () => repo.findById({ id: targetId })
+        });
         expect(byIdPlans).toHaveLength(1);
         expect(byIdPlans[0]?.plan).not.toContain('TABLE FULL SCAN');
 
@@ -1239,9 +1217,10 @@ describe('ModerationRecordRepository dual-engine live contract (MongoDB + option
         ] as const;
 
         for (const { filter, expectedIndex } of cases) {
-          const queryPlans = await explainCapturedQueries(() =>
-            repo.findPage({ filter, offset: 0, limit: 20 })
-          );
+          const queryPlans = await explainCapturedOceanBaseQueries({
+            db: obDb,
+            run: () => repo.findPage({ filter, offset: 0, limit: 20 })
+          });
           const listPlan = queryPlans.find((item) => item.sql.toLowerCase().includes('order by'));
           expect(listPlan, `missing list query for ${JSON.stringify(filter)}`).toBeDefined();
           expect(listPlan!.plan).toContain(expectedIndex);

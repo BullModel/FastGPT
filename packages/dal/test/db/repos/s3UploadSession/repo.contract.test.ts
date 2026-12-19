@@ -1,4 +1,4 @@
-import { CompiledQuery, sql } from 'kysely';
+import { sql } from 'kysely';
 import { Types, type Model } from 'mongoose';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
@@ -22,6 +22,7 @@ import {
   createContractBackends,
   createMockOceanBaseKysely,
   createMongoTestHarness,
+  explainCapturedOceanBaseQueries,
   getCurrentMongoServerTime,
   inspectMongoExplainResult,
   type ContractBackendContext
@@ -137,7 +138,7 @@ describe('S3UploadSessionRepository OceanBase DDL & L0 SQL behavior', () => {
         }
         return { rows: [], numAffectedRows: 1n };
       }
-      if (normalized.startsWith('select utc_timestamp(3) as `now_utc`')) {
+      if (normalized === 'select utc_timestamp(3) as now_utc') {
         return { rows: [{ now_utc: now }] };
       }
       if (normalized.includes('where `token_hash` = ?')) {
@@ -253,6 +254,16 @@ describe('S3UploadSessionRepository OceanBase DDL & L0 SQL behavior', () => {
     expect(await repo.markUsed({ tokenHash: validToken, usedAt: now })).toBe(true);
     expect(await repo.revoke({ tokenHash: validToken, revokedAt: now })).toBe(true);
     expect(await repo.deleteExpiredBefore({ before: now, limit: 10 })).toBe(3);
+    const serverTimeQueriesBefore = queries.filter(
+      (q) => q.sql.toLowerCase() === 'select utc_timestamp(3) as now_utc'
+    ).length;
+    expect(await repo.deleteExpiredBefore({ limit: 10 })).toBe(3);
+    expect(
+      queries.filter((q) => q.sql.toLowerCase() === 'select utc_timestamp(3) as now_utc')
+    ).toHaveLength(serverTimeQueriesBefore + 1);
+    const lastDeleteQuery = queries.at(-1);
+    expect(lastDeleteQuery?.sql.toLowerCase()).toContain('delete from `s3_upload_sessions`');
+    expect(lastDeleteQuery?.parameters[0]).toEqual(now);
 
     await expect(
       repo.create({
@@ -1860,57 +1871,38 @@ describe('S3UploadSessionRepository dual-engine live contract (MongoDB + optiona
           .execute();
         await sql`ANALYZE TABLE ${sql.table(S3UploadSessionTableName)}`.execute(obDb);
 
-        const explainCapturedQueries = async (run: () => Promise<unknown>): Promise<string[]> => {
-          const executor = obDb.getExecutor();
-          const executeSpy = vi.spyOn(executor, 'executeQuery');
-          const captured: CompiledQuery[] = [];
-          try {
-            await run();
-            for (const call of executeSpy.mock.calls) {
-              if (call[0] !== undefined) {
-                captured.push(call[0]);
-              }
-            }
-          } finally {
-            executeSpy.mockRestore();
-          }
-          const plans: string[] = [];
-          for (const query of captured) {
-            const explainResult = await obDb.executeQuery<Record<string, unknown>>(
-              CompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
-            );
-            plans.push(JSON.stringify(explainResult.rows));
-          }
-          return plans;
-        };
-
-        const findPlans = await explainCapturedQueries(() =>
-          repo.findByTokenHash({ tokenHash: makeTokenHash('explain-us-0-') })
-        );
+        const findPlans = await explainCapturedOceanBaseQueries({
+          db: obDb,
+          run: () => repo.findByTokenHash({ tokenHash: makeTokenHash('explain-us-0-') })
+        });
         expect(findPlans).toHaveLength(1);
-        expect(findPlans[0]).toContain('fg_s3_us_token_hash');
-        expect(findPlans[0]).not.toContain('TABLE FULL SCAN');
+        expect(findPlans[0]?.plan).toContain('fg_s3_us_token_hash');
+        expect(findPlans[0]?.plan).not.toContain('TABLE FULL SCAN');
 
-        const casPlans = await explainCapturedQueries(() =>
-          repo.markMultipartCompleting({
-            tokenHash: makeTokenHash('explain-us-0-'),
-            completionAttemptId: 'attempt-ob-explain-1',
-            leaseMs: 300_000
-          })
-        );
+        const casPlans = await explainCapturedOceanBaseQueries({
+          db: obDb,
+          run: () =>
+            repo.markMultipartCompleting({
+              tokenHash: makeTokenHash('explain-us-0-'),
+              completionAttemptId: 'attempt-ob-explain-1',
+              leaseMs: 300_000
+            })
+        });
         expect(casPlans).toHaveLength(1);
-        expect(casPlans[0]).toContain('fg_s3_us_token_hash');
-        expect(casPlans[0]).not.toContain('TABLE FULL SCAN');
+        expect(casPlans[0]?.plan).toContain('fg_s3_us_token_hash');
+        expect(casPlans[0]?.plan).not.toContain('TABLE FULL SCAN');
 
-        const deleteExpiredPlans = await explainCapturedQueries(() =>
-          repo.deleteExpiredBefore({
-            before: new Date(baseExpMs - 1000),
-            limit: 10
-          })
-        );
+        const deleteExpiredPlans = await explainCapturedOceanBaseQueries({
+          db: obDb,
+          run: () =>
+            repo.deleteExpiredBefore({
+              before: new Date(baseExpMs - 1000),
+              limit: 10
+            })
+        });
         expect(deleteExpiredPlans).toHaveLength(1);
-        expect(deleteExpiredPlans[0]).toContain('fg_s3_us_expires_at');
-        expect(deleteExpiredPlans[0]).not.toContain('TABLE FULL SCAN');
+        expect(deleteExpiredPlans[0]?.plan).toContain('fg_s3_us_expires_at');
+        expect(deleteExpiredPlans[0]?.plan).not.toContain('TABLE FULL SCAN');
       });
     });
   }
